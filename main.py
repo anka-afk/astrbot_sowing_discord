@@ -4,66 +4,40 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-import inspect
 import json
-import logging
 import math
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-# Graceful compatibility when AstrBot is not installed (unit/integration test environments)
 try:
-    from astrbot.api import AstrBotConfig, logger as astr_logger  # type: ignore
-    from astrbot.api.event import AstrMessageEvent, filter  # type: ignore
-    from astrbot.api.star import Context, Star, StarTools, register  # type: ignore
-except ImportError:
-    astr_logger = logging.getLogger("astrbot_sowing_discord")
-    AstrBotConfig = dict  # type: ignore
-    AstrMessageEvent = Any  # type: ignore
-    Context = Any  # type: ignore
-
-    class Star:  # type: ignore[no-redef]
-        def __init__(self, context: Any = None):
-            self.context = context
-
-    class StarTools:  # type: ignore[no-redef]
-        @staticmethod
-        def get_data_dir(plugin_name: str = "astrbot_sowing_discord") -> Path:
-            p = Path.cwd() / ".data" / plugin_name
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-    def register(*_args: Any, **_kwargs: Any):  # type: ignore[no-redef]
-        def _decorator(cls: Any) -> Any:
-            return cls
-        return _decorator
-
-    class _DummyFilter:
-        class EventMessageType:
-            GROUP_MESSAGE = "group"
-
-        @staticmethod
-        def command(*_args: Any, **_kwargs: Any):
-            def _dec(fn: Any) -> Any:
-                return fn
-            return _dec
-
-        @staticmethod
-        def event_message_type(*_args: Any, **_kwargs: Any):
-            def _dec(fn: Any) -> Any:
-                return fn
-            return _dec
-
-        @staticmethod
-        def platform_adapter_type(*_args: Any, **_kwargs: Any):
-            def _dec(fn: Any) -> Any:
-                return fn
-            return _dec
-
-    filter = _DummyFilter()  # type: ignore[no-redef]
-
-try:
+    from .astrbot_compat import (
+        ASTRBOT_AVAILABLE,
+        AstrBotConfig,
+        AstrMessageEvent,
+        Context,
+        PLUGIN_NAME,
+        Star,
+        astr_logger,
+        build_onebot_get_msg_fn,
+        consume_cached_migration_report,
+        extract_command_tail,
+        extract_event_umo,
+        extract_onebot_notice,
+        extract_quoted_msg_id,
+        extract_sender_id,
+        extract_submission_parts,
+        extract_submission_parts_async,
+        filter,
+        is_bot_admin,
+        is_group_or_bot_admin,
+        pre_migrate_disk_config_if_needed,
+        resolve_astrbot_temp_dirs,
+        resolve_plugin_data_dir,
+        resolve_session_umo,
+        save_plugin_config,
+        stop_event_propagation,
+    )
     from .ambient.air_reader import AirReader
     from .commands.admin import AdminHandler
     from .commands.manual_pull import ManualPullHandler
@@ -82,6 +56,33 @@ try:
     from .sources.rss_source import RssSource
     from .storage.db import SowingDB
 except ImportError:
+    from astrbot_compat import (
+        ASTRBOT_AVAILABLE,
+        AstrBotConfig,
+        AstrMessageEvent,
+        Context,
+        PLUGIN_NAME,
+        Star,
+        astr_logger,
+        build_onebot_get_msg_fn,
+        consume_cached_migration_report,
+        extract_command_tail,
+        extract_event_umo,
+        extract_onebot_notice,
+        extract_quoted_msg_id,
+        extract_sender_id,
+        extract_submission_parts,
+        extract_submission_parts_async,
+        filter,
+        is_bot_admin,
+        is_group_or_bot_admin,
+        pre_migrate_disk_config_if_needed,
+        resolve_astrbot_temp_dirs,
+        resolve_plugin_data_dir,
+        resolve_session_umo,
+        save_plugin_config,
+        stop_event_propagation,
+    )
     from ambient.air_reader import AirReader
     from commands.admin import AdminHandler
     from commands.manual_pull import ManualPullHandler
@@ -99,6 +100,11 @@ except ImportError:
     from sources.local_onebot_source import LocalOneBotSource
     from sources.rss_source import RssSource
     from storage.db import SowingDB
+
+# When imported by AstrBot PluginManager, pre-migrate any legacy v1 config JSON on disk
+# before AstrBotConfig.__init__ strips unknown `banshi_*` keys against _conf_schema.json.
+if ASTRBOT_AVAILABLE:
+    pre_migrate_disk_config_if_needed(plugin_name=PLUGIN_NAME)
 
 
 def _parse_extra_hub_entry(entry: Any, idx: int) -> Optional[dict[str, Any]]:
@@ -136,53 +142,14 @@ def _parse_extra_hub_entry(entry: Any, idx: int) -> Optional[dict[str, Any]]:
     return None
 
 
-def _is_bot_admin(event: Any) -> bool:
+def _is_bot_admin(event: Any, context: Any = None) -> bool:
     """Return True strictly if sender is an AstrBot bot administrator."""
-    is_admin_attr = getattr(event, "is_admin", None)
-    if callable(is_admin_attr):
-        try:
-            res = is_admin_attr()
-        except Exception:
-            return False
-        if inspect.iscoroutine(res):
-            res.close()
-            return False
-        return res is True
-    if isinstance(is_admin_attr, bool):
-        return is_admin_attr
-    return str(getattr(event, "role", "") or "").strip().lower() in ("admin", "superadmin")
+    return is_bot_admin(event, context=context)
 
 
-def _is_group_or_bot_admin(event: Any) -> bool:
+def _is_group_or_bot_admin(event: Any, context: Any = None) -> bool:
     """Return True if sender is an AstrBot bot admin OR verified group owner/admin."""
-    if _is_bot_admin(event):
-        return True
-
-    event_role = str(getattr(event, "role", "") or "").strip().lower()
-    if event_role in ("owner", "admin"):
-        return True
-
-    msg_obj = getattr(event, "message_obj", None)
-    if msg_obj is not None:
-        sender = getattr(msg_obj, "sender", None)
-        if sender is not None:
-            sender_role = (
-                sender.get("role", "")
-                if isinstance(sender, dict)
-                else getattr(sender, "role", "")
-            )
-            if str(sender_role or "").strip().lower() in ("owner", "admin"):
-                return True
-
-        raw = getattr(msg_obj, "raw_message", None)
-        if isinstance(raw, dict):
-            raw_sender = raw.get("sender")
-            if isinstance(raw_sender, dict):
-                raw_role = str(raw_sender.get("role", "") or "").strip().lower()
-                if raw_role in ("owner", "admin"):
-                    return True
-
-    return False
+    return is_group_or_bot_admin(event, context=context)
 
 
 class CommandRateLimiter:
@@ -263,66 +230,14 @@ class CommandRateLimiter:
 
 def _extract_quoted_msg_id(event: Any) -> str:
     """Best-effort extraction of quoted/replied message ID from an AstrBot event."""
-    msg_obj = getattr(event, "message_obj", None)
-    if msg_obj is not None:
-        raw = getattr(msg_obj, "raw_message", None)
-        if isinstance(raw, dict):
-            for seg in raw.get("message") or []:
-                if isinstance(seg, dict) and seg.get("type") == "reply":
-                    mid = (seg.get("data") or {}).get("id")
-                    if mid:
-                        return str(mid)
-        for comp in getattr(msg_obj, "message", None) or []:
-            if type(comp).__name__.lower() == "reply":
-                mid = getattr(comp, "id", None) or getattr(comp, "message_id", None)
-                if mid:
-                    return str(mid)
-    return ""
+    return extract_quoted_msg_id(event)
 
 
 def _extract_submission_parts(event: Any) -> dict[str, Any]:
     """Extract text, images, videos, and chat_nodes from an AstrBot message event."""
-    images: list[dict[str, Any]] = []
-    videos: list[dict[str, Any]] = []
-    chat_nodes: list[dict[str, Any]] = []
-    text_parts: list[str] = []
-
-    msg_obj = getattr(event, "message_obj", None)
-    components = getattr(msg_obj, "message", None) or []
-    for comp in components:
-        cname = type(comp).__name__.lower()
-        if cname == "plain":
-            txt = str(getattr(comp, "text", "") or "").strip()
-            if txt:
-                text_parts.append(txt)
-        elif cname == "image":
-            url = str(getattr(comp, "url", "") or getattr(comp, "file", "") or "").strip()
-            if url:
-                images.append({"url": url})
-        elif cname == "video":
-            videos.append({"file": str(getattr(comp, "file", "") or "")})
-        elif cname in ("nodes", "node", "forward"):
-            nodes = getattr(comp, "nodes", None) or getattr(comp, "content", None) or []
-            if isinstance(nodes, list):
-                for n in nodes:
-                    if isinstance(n, dict):
-                        chat_nodes.append(n)
-
-    return {
-        "text": "\n".join(text_parts).strip(),
-        "images": images,
-        "videos": videos,
-        "chat_nodes": chat_nodes,
-    }
+    return extract_submission_parts(event, command_names=("投稿",))
 
 
-@register(
-    "astrbot_plugin_sowing_discord",
-    "Anka",
-    "搬史自动化 2.0：多源可插拔跨平台群聊搬史插件",
-    "2.0.1",
-    "https://github.com/anka/astrbot_plugin_sowing_discord",
-)
 class SowingDiscordPlugin(Star):
     """AstrBot v2 plugin implementing Source -> Pipeline -> Sink & 5-state AirReader."""
 
@@ -334,29 +249,25 @@ class SowingDiscordPlugin(Star):
         data_dir: Optional[str | Path] = None,
         start_background_tasks: bool = True,
     ):
-        super().__init__(context)
-        self.data_dir = (
-            Path(data_dir)
-            if data_dir is not None
-            else Path(StarTools.get_data_dir("astrbot_sowing_discord"))
+        super().__init__(context, config)
+        self.data_dir = resolve_plugin_data_dir(
+            PLUGIN_NAME, explicit_data_dir=data_dir
         )
-        self.data_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Detect & migrate legacy v1 config if present
+        # 1. Detect & migrate legacy v1 config if present (either in-memory or pre-migrated on disk)
         raw_cfg = dict(config or {})
+        pre_report = consume_cached_migration_report(config, PLUGIN_NAME)
         migrated_cfg, report = migrate_v1_to_v2(raw_cfg, self.data_dir)
         self.config: dict[str, Any] = migrated_cfg
-        self.migration_report: MigrationReport = report
         if report.migrated:
+            self.migration_report: MigrationReport = report
             astr_logger.info(report.summary)
-            # Persist migrated keys back if AstrBotConfig supports save_config()
-            if config is not None and hasattr(config, "save_config"):
-                try:
-                    config.clear()  # type: ignore[attr-defined]
-                    config.update(migrated_cfg)  # type: ignore[attr-defined]
-                    config.save_config()  # type: ignore[attr-defined]
-                except Exception as exc:
-                    astr_logger.warning("Failed to save migrated AstrBotConfig: %s", exc)
+            save_plugin_config(config, migrated_cfg)
+        elif isinstance(pre_report, MigrationReport) and pre_report.migrated:
+            self.migration_report = pre_report
+            astr_logger.info(pre_report.summary)
+        else:
+            self.migration_report = report
 
         # 2. Storage & Cache (allow admin-configured Hub base URLs as trusted origins for LAN/self-hosted Hubs)
         self.db = SowingDB(self.data_dir / "sowing_v2.db")
@@ -420,9 +331,16 @@ class SowingDiscordPlugin(Star):
             air_reader=self.air_reader,
         )
         primary_hub = self._get_submit_hub()
-        allowed_local_dirs = self.config.get("submit_allowed_local_dirs") or []
+        allowed_local_dirs = [
+            *resolve_astrbot_temp_dirs(),
+            *(self.config.get("submit_allowed_local_dirs") or []),
+        ]
         self.submit_handler: Optional[SubmitHandler] = (
-            SubmitHandler(primary_hub, allowed_local_dirs=allowed_local_dirs)
+            SubmitHandler(
+                primary_hub,
+                allowed_local_dirs=allowed_local_dirs,
+                trusted_origins=self.trusted_origins,
+            )
             if primary_hub is not None
             else None
         )
@@ -443,9 +361,15 @@ class SowingDiscordPlugin(Star):
             group_cooldown_sec=float(self.config.get("submit_group_cooldown_sec", 5.0)),
         )
 
-        # 7. Background asyncio tasks
+        # 7. Background asyncio tasks (started in __init__ if a loop is active, or in initialize())
+        self._should_start_bg_tasks = bool(start_background_tasks)
         self._bg_tasks: list[asyncio.Task[Any]] = []
-        if start_background_tasks:
+        if self._should_start_bg_tasks:
+            self._maybe_start_background_tasks()
+
+    async def initialize(self) -> None:
+        """AstrBot lifecycle hook (v3.4 ~ v4.x+): ensure background tasks are running."""
+        if self._should_start_bg_tasks:
             self._maybe_start_background_tasks()
 
     def _collect_trusted_hub_origins(self) -> tuple[str, ...]:
@@ -511,7 +435,15 @@ class SowingDiscordPlugin(Star):
                 sid = f"rss:{idx}"
                 tags = ["RSS"]
             if url:
-                self.sources.append(RssSource(source_id=sid, feed_url=url, db=self.db, default_tags=tags))
+                self.sources.append(
+                    RssSource(
+                        source_id=sid,
+                        feed_url=url,
+                        db=self.db,
+                        default_tags=tags,
+                        trusted_origins=self.trusted_origins,
+                    )
+                )
 
         local_groups = [str(g).strip() for g in (self.config.get("local_onebot_groups") or []) if str(g).strip()]
         if local_groups:
@@ -532,13 +464,17 @@ class SowingDiscordPlugin(Star):
         return None
 
     def _maybe_start_background_tasks(self) -> None:
+        if any(not t.done() for t in self._bg_tasks):
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._bg_tasks.append(loop.create_task(self._sync_loop(), name="sowing_v2_sync"))
-        self._bg_tasks.append(loop.create_task(self._ambient_loop(), name="sowing_v2_ambient"))
-        self._bg_tasks.append(loop.create_task(self._feedback_loop(), name="sowing_v2_feedback"))
+        self._bg_tasks = [
+            loop.create_task(self._sync_loop(), name="sowing_v2_sync"),
+            loop.create_task(self._ambient_loop(), name="sowing_v2_ambient"),
+            loop.create_task(self._feedback_loop(), name="sowing_v2_feedback"),
+        ]
 
     async def sync_all_sources(self) -> list[Any]:
         results = []
@@ -551,9 +487,14 @@ class SowingDiscordPlugin(Star):
     async def run_ambient_tick(self) -> list[str]:
         """Evaluate all target groups with AirReader and deliver to LULL_READY groups."""
         delivered_groups: list[str] = []
-        target_groups = [
+        raw_targets = [
             str(g).strip() for g in (self.config.get("target_groups") or []) if str(g).strip()
         ]
+        target_groups = list(
+            dict.fromkeys(
+                resolve_session_umo(g, context=self.context) for g in raw_targets if g
+            )
+        )
         for group_umo in target_groups:
             cfg = self.db.get_group_settings(group_umo, defaults=self.default_group_settings)
             if not cfg.get("enabled", True) or not cfg.get("ambient_enabled", True):
@@ -610,38 +551,50 @@ class SowingDiscordPlugin(Star):
     # ------------------------------------------------------------------
     @filter.command("来坨史", alias={"搬史"})
     async def cmd_manual_pull(self, event: AstrMessageEvent, tag: str = ""):
-        group_umo = str(getattr(event, "unified_msg_origin", ""))
-        user_id = str(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
-        is_admin = _is_bot_admin(event)
+        group_umo = extract_event_umo(event)
+        user_id = extract_sender_id(event)
+        is_admin = _is_bot_admin(event, self.context)
+        resolved_tag = extract_command_tail(
+            event, ("来坨史", "搬史"), fallback_arg=tag
+        )
         wait_sec = self.pull_rate_limiter.check_and_record(
             "manual_pull", group_umo=group_umo, user_id=user_id, bypass=is_admin
         )
         if wait_sec > 0.0:
             yield event.plain_result(f"手速太快啦，请 {math.ceil(wait_sec)} 秒后再来坨史~")
+            stop_event_propagation(event)
             return
         res = await self.manual_pull_handler.pull_and_deliver(
-            group_umo, tag=tag, trigger_type="manual"
+            group_umo, tag=resolved_tag, trigger_type="manual"
         )
         if not res.ok and res.message:
             yield event.plain_result(res.message)
+        stop_event_propagation(event)
 
     @filter.command("投稿")
     async def cmd_submit(self, event: AstrMessageEvent, tags_or_note: str = ""):
         if self.submit_handler is None:
             yield event.plain_result("当前未启用任何 Hub，无法使用 /投稿。")
+            stop_event_propagation(event)
             return
-        group_umo = str(getattr(event, "unified_msg_origin", ""))
-        user_id = str(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
-        is_admin = _is_bot_admin(event)
+        group_umo = extract_event_umo(event)
+        user_id = extract_sender_id(event)
+        is_admin = _is_bot_admin(event, self.context)
         wait_sec = self.submit_rate_limiter.check_and_record(
             "submit", group_umo=group_umo, user_id=user_id, bypass=is_admin
         )
         if wait_sec > 0.0:
             yield event.plain_result(f"投稿太频繁啦，请 {math.ceil(wait_sec)} 秒后再试~")
+            stop_event_propagation(event)
             return
-        parts = _extract_submission_parts(event)
-        tags = [t.lstrip("#") for t in tags_or_note.split() if t.startswith("#")]
-        note = " ".join(t for t in tags_or_note.split() if not t.startswith("#")).strip()
+        full_args = extract_command_tail(
+            event, ("投稿",), fallback_arg=tags_or_note
+        )
+        parts = await extract_submission_parts_async(
+            event, context=self.context, command_names=("投稿",)
+        )
+        tags = [t.lstrip("#") for t in full_args.split() if t.startswith("#")]
+        note = " ".join(t for t in full_args.split() if not t.startswith("#")).strip()
         text = parts["text"] or note
         res = await self.submit_handler.submit(
             text=text,
@@ -653,42 +606,72 @@ class SowingDiscordPlugin(Star):
             is_bot_admin=is_admin,
         )
         yield event.plain_result(res.message)
+        stop_event_propagation(event)
 
     @filter.command("烂史")
     async def cmd_report(self, event: AstrMessageEvent, reason: str = ""):
-        group_umo = str(getattr(event, "unified_msg_origin", ""))
-        user_id = str(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
+        group_umo = extract_event_umo(event)
+        user_id = extract_sender_id(event)
         quoted_id = _extract_quoted_msg_id(event)
+        full_reason = extract_command_tail(
+            event, ("烂史",), fallback_arg=reason
+        )
         res = self.report_handler.handle_report(
             group_umo=group_umo,
             user_id=user_id,
             quoted_bot_msg_id=quoted_id,
-            raw_reason=reason,
+            raw_reason=full_reason,
         )
         yield event.plain_result(res.message)
+        stop_event_propagation(event)
 
     @filter.command("史库")
     async def cmd_admin(self, event: AstrMessageEvent, args: str = ""):
-        group_umo = str(getattr(event, "unified_msg_origin", ""))
-        authorized = _is_group_or_bot_admin(event)
-        reply = self.admin_handler.handle(group_umo, args, is_authorized=authorized)
+        group_umo = extract_event_umo(event)
+        authorized = _is_group_or_bot_admin(event, self.context)
+        full_args = extract_command_tail(
+            event, ("史库",), fallback_arg=args
+        )
+        reply = self.admin_handler.handle(group_umo, full_args, is_authorized=authorized)
         yield event.plain_result(reply)
+        stop_event_propagation(event)
 
     # ------------------------------------------------------------------
     # Passive group message & OneBot notice hooks
     # ------------------------------------------------------------------
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def on_group_message(self, event: AstrMessageEvent):
-        group_umo = str(getattr(event, "unified_msg_origin", ""))
+        group_umo = extract_event_umo(event)
         if not group_umo:
             return
+
+        # Route OneBot v11 notice events (e.g. group_msg_emoji_like) without counting as chat
+        notice = extract_onebot_notice(event)
+        if notice is not None:
+            if notice.get("notice_type") == "group_msg_emoji_like":
+                get_msg_fn = build_onebot_get_msg_fn(
+                    context=self.context, group_umo=group_umo, event=event
+                )
+                await self.handle_onebot_notice(
+                    notice, group_umo=group_umo, get_msg=get_msg_fn
+                )
+            return
+
         self.air_reader.record_human_message(group_umo)
 
         quoted_id = _extract_quoted_msg_id(event)
         if quoted_id:
-            user_id = str(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
+            user_id = extract_sender_id(event)
             msg_text = str(event.get_message_str()) if hasattr(event, "get_message_str") else ""
-            if user_id and msg_text:
+            # Skip explicit plugin commands (e.g. `/烂史 火星`) so they are not double-counted as reply text
+            is_plugin_cmd = bool(
+                msg_text
+                and extract_command_tail(
+                    event, ("来坨史", "搬史", "投稿", "烂史", "史库"), fallback_arg="__NONE__"
+                )
+                != "__NONE__"
+            )
+            if user_id and msg_text and not is_plugin_cmd:
                 self.feedback_collector.collect_reply_text(
                     group_umo=group_umo,
                     quoted_bot_msg_id=quoted_id,
@@ -708,12 +691,17 @@ class SowingDiscordPlugin(Star):
         if raw_event.get("notice_type") != "group_msg_emoji_like":
             return
 
+        effective_get_msg = get_msg or build_onebot_get_msg_fn(
+            context=self.context, group_umo=group_umo
+        )
         if self.local_onebot_source is not None:
-            await self.local_onebot_source.handle_emoji_like_event(raw_event, get_msg=get_msg)
+            await self.local_onebot_source.handle_emoji_like_event(
+                raw_event, get_msg=effective_get_msg
+            )
 
         # Also check if group members reacted to a bot-sent meme for anonymous feedback
         gid = str(raw_event.get("group_id", "")).strip()
-        umo = group_umo or (f"aiocqhttp:GroupMessage:{gid}" if gid else "")
+        umo = group_umo or (resolve_session_umo(gid, context=self.context) if gid else "")
         mid = str(raw_event.get("message_id", "")).strip()
         uid = str(raw_event.get("user_id", "")).strip()
         is_add = bool(raw_event.get("is_add", True))

@@ -249,12 +249,16 @@ class SubmitHandler:
         media_fetcher: Optional[MediaFetcher] = None,
         session: Optional[aiohttp.ClientSession] = None,
         allowed_local_dirs: Optional[Sequence[str | Path]] = None,
+        trusted_origins: Sequence[str] = (),
     ):
         self.hub_source = hub_source
         self._media_fetcher = media_fetcher
         self._session = session
         self.allowed_local_dirs: tuple[Path, ...] = tuple(
             Path(d).resolve() for d in (allowed_local_dirs or ())
+        )
+        self.trusted_origins: tuple[str, ...] = tuple(
+            str(o).strip() for o in trusted_origins if str(o).strip()
         )
 
     def _limits(self) -> dict[str, int]:
@@ -301,7 +305,9 @@ class SubmitHandler:
             session = (
                 self._session
                 if not own_session
-                else create_safe_http_session(timeout=20.0)
+                else create_safe_http_session(
+                    timeout=20.0, trusted_origins=self.trusted_origins
+                )
             )
             try:
                 data, mime, final_url = await safe_fetch_bytes(
@@ -309,6 +315,7 @@ class SubmitHandler:
                     url,
                     max_bytes=byte_cap,
                     timeout=20.0,
+                    trusted_origins=self.trusted_origins,
                 )
                 filename = Path(urlparse(final_url).path).name or "upload.bin"
                 return data, filename, mime

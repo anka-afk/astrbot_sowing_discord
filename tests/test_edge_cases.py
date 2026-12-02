@@ -9,6 +9,7 @@ from typing import Any
 from aiohttp import web
 import pytest
 
+from astrbot_compat import extract_image_local_path
 from feedback.collector import FeedbackCollector
 from main import SowingDiscordPlugin
 from models.meme import MemeBlock, MemeItem
@@ -98,7 +99,8 @@ async def test_wechat_sink_downloads_via_media_cache(tmp_path: Path) -> None:
         img_comp = [c for c in delivered[0][1].chain if isinstance(c, Image)][0]
         # WeChat platform must resolve to a local filesystem path via MediaCache
         assert img_comp.file != ""
-        assert Path(img_comp.file).exists()
+        local_file = extract_image_local_path(img_comp)
+        assert local_file is not None and local_file.exists()
     finally:
         await cache.close()
         await runner.cleanup()

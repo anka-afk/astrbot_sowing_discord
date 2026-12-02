@@ -3,7 +3,8 @@
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-![Version](https://img.shields.io/badge/Version-2.0.0-purple)
+![Version](https://img.shields.io/badge/Version-2.0.2-purple)
+![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.28.2-orange)
 ![Python Version](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 [![Contributors](https://img.shields.io/github/contributors/anka-afk/astrbot_sowing_discord?color=green)](https://github.com/anka-afk/astrbot_sowing_discord/graphs/contributors)

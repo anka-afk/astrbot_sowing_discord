@@ -136,7 +136,9 @@ class ManualPullHandler:
             )
 
         comment = await self.commentary.generate(
-            item, probability=float(settings.get("llm_comment_prob", 0.3))
+            item,
+            probability=float(settings.get("llm_comment_prob", 0.3)),
+            umo=group_umo,
         )
         delivery = await self.sink.deliver(item, group_umo, commentary=comment)
         if not delivery.ok:

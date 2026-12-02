@@ -58,3 +58,5 @@ coverage.xml
 # Ignore local runtime or cache directories if any
 runtime/
 cache/
+data/
+.data/

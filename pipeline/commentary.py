@@ -9,8 +9,10 @@ import re
 from typing import Any, Awaitable, Callable, Optional
 
 try:
+    from ..astrbot_compat import invoke_astrbot_llm
     from ..models.meme import MemeItem
 except ImportError:
+    from astrbot_compat import invoke_astrbot_llm
     from models.meme import MemeItem
 
 logger = logging.getLogger(__name__)
@@ -108,37 +110,25 @@ class CommentaryGenerator:
             tags=tags or "无",
         )
 
-    async def _call_astrbot_provider(self, prompt: str) -> Optional[str]:
+    async def _call_astrbot_provider(
+        self, prompt: str, *, umo: Optional[str] = None
+    ) -> Optional[str]:
         if self._llm_invoker is not None:
             return await self._llm_invoker(prompt)
-        if self.context is None:
-            return None
-
-        get_provider = getattr(self.context, "get_using_provider", None)
-        if not callable(get_provider):
-            return None
-        provider = get_provider()
-        if provider is None:
-            return None
-
-        text_chat = getattr(provider, "text_chat", None)
-        if not callable(text_chat):
-            return None
-
-        try:
-            resp = await text_chat(prompt=prompt, system_prompt=_SYSTEM_PROMPT)
-        except TypeError:
-            # Graceful fallback for providers that do not accept system_prompt kwarg
-            resp = await text_chat(prompt=f"{_SYSTEM_PROMPT}\n\n{prompt}")
-        if resp is None:
-            return None
-        text = getattr(resp, "completion_text", None)
-        if text is None and isinstance(resp, str):
-            text = resp
-        return str(text) if text else None
+        return await invoke_astrbot_llm(
+            self.context,
+            prompt,
+            system_prompt=_SYSTEM_PROMPT,
+            umo=umo,
+        )
 
     async def generate(
-        self, item: MemeItem, *, probability: float = 0.3, force: bool = False
+        self,
+        item: MemeItem,
+        *,
+        probability: float = 0.3,
+        force: bool = False,
+        umo: Optional[str] = None,
     ) -> Optional[str]:
         """Return a short sanitized commentary string or None (on skip, timeout, error, or unsafe output)."""
         if not force:
@@ -153,7 +143,7 @@ class CommentaryGenerator:
 
         try:
             raw = await asyncio.wait_for(
-                self._call_astrbot_provider(prompt), timeout=self.timeout_sec
+                self._call_astrbot_provider(prompt, umo=umo), timeout=self.timeout_sec
             )
         except asyncio.TimeoutError:
             logger.debug("LLM commentary timed out after %.1fs; degrading silently", self.timeout_sec)

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from astrbot_compat import PLUGIN_REPO, PLUGIN_VERSION
 from models.meme import (
     ChatContentPart,
     ChatMessageNode,
@@ -47,8 +48,9 @@ def _make_item(
 def test_metadata_and_conf_schema_valid() -> None:
     root = Path(__file__).resolve().parent.parent
     meta = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
-    assert meta["version"] == "2.0.1"
+    assert meta["version"] == PLUGIN_VERSION == "2.0.2"
     assert meta["name"] == "astrbot_sowing_discord"
+    assert meta["repo"] == PLUGIN_REPO
 
     schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
     for key in (

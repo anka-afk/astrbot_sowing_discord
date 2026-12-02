@@ -2,53 +2,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 try:
-    from astrbot.api.event import MessageChain  # type: ignore
-    from astrbot.api.message_components import Image, Plain  # type: ignore
-except ImportError:
-    # Graceful lightweight shims when AstrBot is not installed (e.g., unit tests)
-    @dataclass
-    class Plain:  # type: ignore[no-redef]
-        text: str
-
-    @dataclass
-    class Image:  # type: ignore[no-redef]
-        url: str = ""
-        file: str = ""
-
-        @classmethod
-        def fromURL(cls, url: str) -> "Image":
-            return cls(url=url)
-
-        @classmethod
-        def fromFileSystem(cls, path: str) -> "Image":
-            return cls(file=str(path))
-
-    @dataclass
-    class MessageChain:  # type: ignore[no-redef]
-        chain: list[Any] = field(default_factory=list)
-
-        def message(self, text: str) -> "MessageChain":
-            self.chain.append(Plain(text))
-            return self
-
-        def url_image(self, url: str) -> "MessageChain":
-            self.chain.append(Image.fromURL(url))
-            return self
-
-        def file_image(self, path: str) -> "MessageChain":
-            self.chain.append(Image.fromFileSystem(path))
-            return self
-
-
-try:
+    from ..astrbot_compat import (
+        Image,
+        MessageChain,
+        Plain,
+        build_file_image,
+        build_url_image,
+        call_onebot_action,
+        detect_platform_type,
+        resolve_onebot_client,
+        send_message_compat,
+    )
     from ..models.meme import MemeBlock, MemeItem
     from ..utils.net_safety import is_public_http_url_literal
 except ImportError:
+    from astrbot_compat import (
+        Image,
+        MessageChain,
+        Plain,
+        build_file_image,
+        build_url_image,
+        call_onebot_action,
+        detect_platform_type,
+        resolve_onebot_client,
+        send_message_compat,
+    )
     from models.meme import MemeBlock, MemeItem
     from utils.net_safety import is_public_http_url_literal
 
@@ -74,11 +58,9 @@ SendCallable = Callable[[str, Any], Awaitable[Any]]
 ForwardCallable = Callable[[str, list[dict[str, Any]]], Awaitable[Any]]
 
 
-def detect_platform(group_umo: str) -> str:
-    """Extract lowercase platform identifier from AstrBot unified_msg_origin."""
-    if ":" in group_umo:
-        return group_umo.split(":", 1)[0].strip().lower()
-    return "unknown"
+def detect_platform(group_umo: str, context: Any = None) -> str:
+    """Resolve canonical lowercase adapter type name across AstrBot >= 4.28.2 (`platform_id` / UMO)."""
+    return detect_platform_type(group_umo, context=context)
 
 
 def extract_group_id(group_umo: str) -> str:
@@ -88,14 +70,22 @@ def extract_group_id(group_umo: str) -> str:
 
 
 def _extract_msg_id(send_result: Any) -> str:
-    if send_result is None:
+    if send_result is None or isinstance(send_result, bool):
         return ""
-    if isinstance(send_result, dict):
+    if isinstance(send_result, int):
+        return str(send_result)
+    if isinstance(send_result, Mapping):
         mid = send_result.get("message_id") or send_result.get("msg_id") or ""
+        if not mid and isinstance(send_result.get("data"), Mapping):
+            mid = (
+                send_result["data"].get("message_id")
+                or send_result["data"].get("msg_id")
+                or ""
+            )
         return str(mid)
     for attr in ("message_id", "msg_id", "id"):
         val = getattr(send_result, attr, None)
-        if val:
+        if val and not isinstance(val, bool):
             return str(val)
     return ""
 
@@ -147,13 +137,13 @@ class AstrBotSink:
                     mime_hint=mime_hint,
                     convert_webp_to_jpeg=self._needs_webp_degrade(platform),
                 )
-                return Image.fromFileSystem(str(local_path))
+                return build_file_image(local_path)
             except ValueError as exc:
                 logger.warning("Rejected unsafe/oversized media URL %s: %s", clean_url, exc)
                 return None
             except Exception as exc:
                 logger.warning("Local media cache download failed for %s: %s", clean_url, exc)
-        return Image.fromURL(clean_url)
+        return build_url_image(clean_url)
 
     def _build_onebot_forward_nodes_from_msgs(
         self, messages: list[Any], depth: int = 0
@@ -209,19 +199,17 @@ class AstrBotSink:
             res = await self._qq_forward_fn(group_id, nodes)
             return _extract_msg_id(res) or "forward_sent"
 
-        # Try AstrBot aiocqhttp platform adapter if available
+        # Resolve OneBot client across AstrBot v4 (`get_platform_inst`) & v3 (`get_platform`)
         if self.context is not None:
-            get_platform = getattr(self.context, "get_platform", None)
-            if callable(get_platform):
-                plat = get_platform("aiocqhttp")
-                client = getattr(plat, "get_client", lambda: None)() if plat else None
-                if client is not None and hasattr(client, "api"):
-                    res = await client.api.call_action(
-                        "send_group_forward_msg",
-                        group_id=int(group_id) if group_id.isdigit() else group_id,
-                        messages=nodes,
-                    )
-                    return _extract_msg_id(res) or "forward_sent"
+            client = resolve_onebot_client(context=self.context, group_umo=group_umo)
+            if client is not None:
+                res = await call_onebot_action(
+                    client,
+                    "send_group_forward_msg",
+                    group_id=int(group_id) if group_id.isdigit() else group_id,
+                    messages=nodes,
+                )
+                return _extract_msg_id(res) or "forward_sent"
         return None
 
     async def build_chains(
@@ -233,7 +221,7 @@ class AstrBotSink:
         skip_chat_blocks: bool = False,
     ) -> list[MessageChain]:
         """Convert MemeItem blocks into one or more AstrBot MessageChains."""
-        platform = detect_platform(group_umo)
+        platform = detect_platform(group_umo, self.context)
         components: list[Any] = []
 
         if commentary:
@@ -294,8 +282,8 @@ class AstrBotSink:
     async def _send_chain(self, group_umo: str, chain: MessageChain) -> Any:
         if self._send_fn is not None:
             return await self._send_fn(group_umo, chain)
-        if self.context is not None and hasattr(self.context, "send_message"):
-            return await self.context.send_message(group_umo, chain)
+        if self.context is not None:
+            return await send_message_compat(self.context, group_umo, chain)
         raise RuntimeError("No AstrBot context or send_fn configured for AstrBotSink")
 
     async def deliver(
@@ -306,7 +294,7 @@ class AstrBotSink:
         commentary: Optional[str] = None,
     ) -> DeliveryResult:
         """Deliver MemeItem to group_umo with QQ native-forward optional path + image fallback."""
-        platform = detect_platform(group_umo)
+        platform = detect_platform(group_umo, self.context)
         used_native_forward = False
         first_msg_id = ""
         chains_sent = 0
