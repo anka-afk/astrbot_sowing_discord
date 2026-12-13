@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from astrbot.api import logger
+
 try:
     from .astrbot_compat import (
         ASTRBOT_AVAILABLE,
@@ -18,7 +20,6 @@ try:
         Context,
         PLUGIN_NAME,
         Star,
-        astr_logger,
         build_onebot_get_msg_fn,
         consume_cached_migration_report,
         extract_command_tail,
@@ -63,7 +64,6 @@ except ImportError:
         Context,
         PLUGIN_NAME,
         Star,
-        astr_logger,
         build_onebot_get_msg_fn,
         consume_cached_migration_report,
         extract_command_tail,
@@ -261,11 +261,11 @@ class SowingDiscordPlugin(Star):
         self.config: dict[str, Any] = migrated_cfg
         if report.migrated:
             self.migration_report: MigrationReport = report
-            astr_logger.info(report.summary)
+            logger.info(report.summary)
             save_plugin_config(config, migrated_cfg)
         elif isinstance(pre_report, MigrationReport) and pre_report.migrated:
             self.migration_report = pre_report
-            astr_logger.info(pre_report.summary)
+            logger.info(pre_report.summary)
         else:
             self.migration_report = report
 
@@ -521,7 +521,7 @@ class SowingDiscordPlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                astr_logger.warning("Background sync error: %s", exc)
+                logger.warning("Background sync error: %s", exc)
             await asyncio.sleep(interval)
 
     async def _ambient_loop(self) -> None:
@@ -532,7 +532,7 @@ class SowingDiscordPlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                astr_logger.warning("Ambient tick error: %s", exc)
+                logger.warning("Ambient tick error: %s", exc)
             await asyncio.sleep(interval)
 
     async def _feedback_loop(self) -> None:
@@ -544,7 +544,7 @@ class SowingDiscordPlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                astr_logger.warning("Feedback flush error: %s", exc)
+                logger.warning("Feedback flush error: %s", exc)
 
     # ------------------------------------------------------------------
     # Commands
@@ -591,7 +591,10 @@ class SowingDiscordPlugin(Star):
             event, ("投稿",), fallback_arg=tags_or_note
         )
         parts = await extract_submission_parts_async(
-            event, context=self.context, command_names=("投稿",)
+            event,
+            context=self.context,
+            command_names=("投稿",),
+            log_debug=logger.debug,
         )
         tags = [t.lstrip("#") for t in full_args.split() if t.startswith("#")]
         note = " ".join(t for t in full_args.split() if not t.startswith("#")).strip()

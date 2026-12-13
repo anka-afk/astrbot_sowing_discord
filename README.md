@@ -3,7 +3,7 @@
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-![Version](https://img.shields.io/badge/Version-2.0.2-purple)
+![Version](https://img.shields.io/badge/Version-2.0.3-purple)
 ![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.28.2-orange)
 ![Python Version](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)

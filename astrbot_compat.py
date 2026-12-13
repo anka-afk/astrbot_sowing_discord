@@ -12,12 +12,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import importlib.metadata
 import json
-import logging
 import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Optional
 from urllib.parse import unquote, urlparse
+
+from astrbot.api import logger
 
 try:
     from .utils.host_compat import (
@@ -86,11 +87,10 @@ PLUGIN_NAME = "astrbot_sowing_discord"
 PLUGIN_DISPLAY_NAME = "搬史自动化"
 PLUGIN_AUTHOR = "Anka"
 PLUGIN_DESC = "搬史自动化 2.0：多源可插拔跨平台群聊搬史插件"
-PLUGIN_VERSION = "2.0.2"
+PLUGIN_VERSION = "2.0.3"
 PLUGIN_REPO = "https://github.com/anka-afk/astrbot_sowing_discord"
 MIN_ASTRBOT_VERSION = ">=4.28.2"
 
-_FALLBACK_LOGGER = logging.getLogger(PLUGIN_NAME)
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 
 
@@ -110,7 +110,7 @@ def parse_version_tuple(raw_version: str) -> tuple[int, int, int]:
 try:
     # 先初始化公开 API，避免通过 star_tools 触发循环导入。
     import astrbot.api  # type: ignore  # noqa: F401
-    from astrbot.api import AstrBotConfig, logger as astr_logger  # type: ignore
+    from astrbot.api import AstrBotConfig  # type: ignore
     from astrbot.api.event import AstrMessageEvent, MessageChain, filter  # type: ignore
     from astrbot.api.message_components import (  # type: ignore
         Forward,
@@ -149,7 +149,6 @@ try:
     ASTRBOT_AVAILABLE = True
 except ImportError:
     ASTRBOT_AVAILABLE = False
-    astr_logger = _FALLBACK_LOGGER
     AstrBotConfig = dict  # type: ignore[misc,assignment]
     AstrMessageEvent = Any  # type: ignore[misc,assignment]
     Context = Any  # type: ignore[misc,assignment]
@@ -214,7 +213,7 @@ except ImportError:
     class Star:  # type: ignore[no-redef]
         def __init__(self, context: Any = None, config: Any = None) -> None:
             self.context = context
-            self.logger = _FALLBACK_LOGGER
+            self.logger = logger
 
         async def initialize(self) -> None:
             pass
@@ -334,6 +333,9 @@ ASTRBOT_VERSION = ""
 if ASTRBOT_AVAILABLE:
     for _loader in (
         lambda: __import__(
+            "astrbot.api.util", fromlist=["get_astrbot_version"]
+        ).get_astrbot_version(),
+        lambda: __import__(
             "astrbot.core.config.default", fromlist=["VERSION"]
         ).VERSION,
         lambda: getattr(__import__("astrbot"), "__version__", ""),
@@ -346,8 +348,6 @@ if ASTRBOT_AVAILABLE:
                 break
         except Exception:
             continue
-
-logger = astr_logger
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +477,7 @@ def pre_migrate_disk_config_if_needed(
         raw_text = cfg_path.read_text(encoding="utf-8-sig")
         raw_conf = json.loads(raw_text)
     except Exception as exc:
-        astr_logger.warning(
+        logger.warning(
             "Failed to inspect plugin config %s for v1 migration: %s", cfg_path, exc
         )
         return None
@@ -498,7 +498,7 @@ def pre_migrate_disk_config_if_needed(
         _PRE_MIGRATION_REPORTS[plugin_name] = report
         return report
     except Exception as exc:
-        astr_logger.warning(
+        logger.warning(
             "Pre-migration of on-disk config %s failed: %s", cfg_path, exc
         )
         return None
@@ -535,10 +535,10 @@ def save_plugin_config(config_obj: Any, updated_cfg: Mapping[str, Any]) -> bool:
             config_obj.save_config(dict(updated_cfg))
             return True
         except Exception as exc:
-            astr_logger.warning("Failed to save AstrBotConfig via fallback: %s", exc)
+            logger.warning("Failed to save AstrBotConfig via fallback: %s", exc)
             return False
     except Exception as exc:
-        astr_logger.warning("Failed to save AstrBotConfig: %s", exc)
+        logger.warning("Failed to save AstrBotConfig: %s", exc)
         return False
 
 
@@ -626,7 +626,7 @@ async def send_message_compat(
             except ImportError:
                 pass
             except Exception as exc:
-                astr_logger.debug(
+                logger.debug(
                     "Direct OneBot send_group_msg failed (%s); falling back to context.send_message",
                     exc,
                 )
@@ -671,7 +671,6 @@ __all__ = [
     "Star",
     "StarTools",
     "Video",
-    "astr_logger",
     "build_file_image",
     "build_onebot_get_msg_fn",
     "build_url_image",

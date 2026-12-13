@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Iterable, Optional
+
+from astrbot.api import logger
 
 try:
     from ..models.meme import MemeAttribution, MemeBlock, MemeItem
@@ -19,8 +20,6 @@ except ImportError:
     from utils.net_safety import is_public_http_url_literal
 
 from .base import BaseSource, SyncResult
-
-logger = logging.getLogger(__name__)
 
 GetMsgCallable = Callable[[str], Awaitable[Optional[dict[str, Any]]]]
 

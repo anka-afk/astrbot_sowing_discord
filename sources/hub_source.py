@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
 import secrets
 import time
 from typing import Any, Optional
 
 import aiohttp
+from astrbot.api import logger
 
 try:
     from ..models.meme import ChatMessageNode, HubMeta, MemeItem
@@ -21,8 +21,6 @@ except ImportError:
     from storage.db import SowingDB
 
 from .base import BaseSource, SyncResult
-
-logger = logging.getLogger(__name__)
 
 MIN_POW_DIFFICULTY_BITS = 1
 MAX_POW_DIFFICULTY_BITS = 22

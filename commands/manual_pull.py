@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
+
+from astrbot.api import logger
 
 try:
     from ..ambient.air_reader import AirReader
@@ -26,8 +27,6 @@ except ImportError:
     from sources.base import BaseSource
     from sources.hub_source import HubSource
     from storage.db import SowingDB
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass

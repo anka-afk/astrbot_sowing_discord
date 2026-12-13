@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping, Optional
 
-logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 V1_SIGNATURE_KEYS = (
     "banshi_group_list",

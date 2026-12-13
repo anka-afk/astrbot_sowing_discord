@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import html
-import logging
 import re
 import time
 import xml.etree.ElementTree as ET
 from typing import Optional, Sequence
 
 import aiohttp
+from astrbot.api import logger
 
 try:
     import defusedxml.ElementTree as _SAFE_ET  # type: ignore
@@ -35,8 +35,6 @@ except ImportError:
     )
 
 from .base import BaseSource, SyncResult
-
-logger = logging.getLogger(__name__)
 
 MAX_RSS_BYTES = 5 * 1024 * 1024  # 5 MB
 _FORBIDDEN_XML_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import logging
 import re
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
+
+from astrbot.api import logger
 
 try:
     from ..models.meme import REPORT_REASONS
@@ -18,8 +19,6 @@ except ImportError:
     from models.meme import REPORT_REASONS
     from sources.hub_source import HubSource
     from storage.db import SowingDB
-
-logger = logging.getLogger(__name__)
 
 # Positive & negative reply keywords when quoting a bot meme message
 POSITIVE_REPLY_RE = re.compile(

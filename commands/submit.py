@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from urllib.parse import urlparse
 
 import aiohttp
+from astrbot.api import logger
 
 try:
     from ..models.meme import DEFAULT_LIMITS
@@ -19,8 +19,6 @@ except ImportError:
     from models.meme import DEFAULT_LIMITS
     from sources.hub_source import HubSource
     from utils.net_safety import create_safe_http_session, is_safe_http_url, safe_fetch_bytes
-
-logger = logging.getLogger(__name__)
 
 
 class MediaValidationError(ValueError):

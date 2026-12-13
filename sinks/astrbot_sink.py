@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Sequence
+
+from astrbot.api import logger
 
 try:
     from ..astrbot_compat import (
@@ -37,8 +38,6 @@ except ImportError:
     from utils.net_safety import is_public_http_url_literal
 
 from .media_cache import MediaCache
-
-logger = logging.getLogger(__name__)
 
 # Platforms where external URL images are unreliable or WebP needs JPEG fallback
 _LOCAL_DOWNLOAD_PLATFORMS = ("wechat", "gewechat", "wechatpad", "wecom", "wx")

@@ -147,12 +147,44 @@ def test_host_compat_has_no_astrbot_imports() -> None:
             assert not any(alias.name.startswith("astrbot") for alias in node.names)
 
 
+def test_no_stdlib_logging_and_logger_strictly_from_astrbot_api() -> None:
+    """确保全库严禁使用内置 `logging` 模块或 `getLogger`，且业务模块 `logger` 仅从 `astrbot.api` 导入。"""
+    root = Path(__file__).resolve().parents[1]
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        if rel.parts[0] in {".git", ".github", ".pytest_cache", ".venv", "__pycache__", ".data", "data"}:
+            continue
+        is_test_file = rel.parts[0] == "tests"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "logging" and not alias.name.startswith(
+                        "logging."
+                    ), f"{path}:{node.lineno}: 严禁导入内置 logging 模块"
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert module != "logging" and not module.startswith(
+                    "logging."
+                ), f"{path}:{node.lineno}: 严禁从内置 logging 模块导入"
+                if not is_test_file and any(
+                    (alias.asname or alias.name) == "logger" for alias in node.names
+                ):
+                    assert (
+                        module == "astrbot.api" and node.level == 0
+                    ), f"{path}:{node.lineno}: logger 必须严格通过 `from astrbot.api import logger` 导入"
+            elif isinstance(node, ast.Attribute):
+                assert (
+                    node.attr != "getLogger"
+                ), f"{path}:{node.lineno}: 严禁调用 getLogger()"
+
+
 def test_metadata_yaml_declares_v430_marketplace_category() -> None:
     """确保 `metadata.yaml` 完整声明 `>=4.28.2` 版本约束与 v4.30 插件市场字段。"""
     root = Path(__file__).resolve().parents[1]
     metadata = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
     assert metadata["name"] == PLUGIN_NAME == "astrbot_sowing_discord"
-    assert metadata["version"] == PLUGIN_VERSION == "2.0.2"
+    assert metadata["version"] == PLUGIN_VERSION == "2.0.3"
     assert metadata["repo"] == PLUGIN_REPO
     assert metadata["category"] == "entertainment"
     assert metadata["category"] in RECOMMENDED_PLUGIN_CATEGORIES

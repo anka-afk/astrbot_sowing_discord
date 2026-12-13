@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 import inspect
-import logging
 import re
 from typing import Any, Callable, Optional
 
@@ -42,8 +41,6 @@ __all__ = [
     "resolve_session_umo",
     "stop_event_propagation",
 ]
-
-logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL_CONFIG_KEYS = ("model", "model_name", "chat_model")
 _LEADING_AT_RE = re.compile(r"^(?:@\S+\s+)+")
@@ -531,6 +528,7 @@ async def invoke_astrbot_llm(
     *,
     system_prompt: str = "",
     umo: Optional[str] = None,
+    log_debug: Optional[Callable[..., Any]] = None,
 ) -> Optional[str]:
     """调用宿主配置的聊天模型生成纯文本回复。
 
@@ -559,7 +557,8 @@ async def invoke_astrbot_llm(
                 if out is not None:
                     return out
         except Exception as exc:
-            logger.debug("context.llm_generate path skipped/failed: %s", exc)
+            if callable(log_debug):
+                log_debug("context.llm_generate path skipped/failed: %s", exc)
 
     get_prov_async = getattr(context, "get_using_provider_async", None)
     if callable(get_prov_async):
@@ -570,7 +569,8 @@ async def invoke_astrbot_llm(
                     provider, prompt, system_prompt=system_prompt
                 )
         except Exception as exc:
-            logger.debug("context.get_using_provider_async failed: %s", exc)
+            if callable(log_debug):
+                log_debug("context.get_using_provider_async failed: %s", exc)
 
     get_prov_mock = getattr(context, "get_using_provider", None)
     if callable(get_prov_mock):
@@ -1114,6 +1114,7 @@ async def extract_submission_parts_async(
     *,
     context: Any = None,
     command_names: Sequence[str] = ("投稿",),
+    log_debug: Optional[Callable[..., Any]] = None,
 ) -> dict[str, Any]:
     """异步提取投稿要素，并在引用合并转发 `Forward(id=...)` 时通过 `get_forward_msg` 展开节点。"""
     parts = extract_submission_parts(event, command_names=command_names)
@@ -1143,5 +1144,6 @@ async def extract_submission_parts_async(
                             if norm is not None:
                                 parts["chat_nodes"].append(norm)
                 except Exception as exc:
-                    logger.debug("get_forward_msg(%s) failed during /投稿: %s", fid, exc)
+                    if callable(log_debug):
+                        log_debug("get_forward_msg(%s) failed during /投稿: %s", fid, exc)
     return parts

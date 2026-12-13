@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import time
 import uuid
@@ -12,6 +11,7 @@ from typing import Optional, Sequence
 from urllib.parse import urlparse
 
 import aiohttp
+from astrbot.api import logger
 
 try:
     from ..utils.net_safety import (
@@ -25,8 +25,6 @@ except ImportError:
         is_public_http_url_literal,
         safe_fetch_bytes,
     )
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_DOWNLOAD_BYTES = 12 * 1024 * 1024  # 12 MB
 MAX_IMAGE_PIXELS_CAP = 40_000_000

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import random
 import re
 from typing import Any, Awaitable, Callable, Optional
+
+from astrbot.api import logger
 
 try:
     from ..astrbot_compat import invoke_astrbot_llm
@@ -14,8 +15,6 @@ try:
 except ImportError:
     from astrbot_compat import invoke_astrbot_llm
     from models.meme import MemeItem
-
-logger = logging.getLogger(__name__)
 
 LLMInvoker = Callable[[str], Awaitable[Optional[str]]]
 
@@ -120,6 +119,7 @@ class CommentaryGenerator:
             prompt,
             system_prompt=_SYSTEM_PROMPT,
             umo=umo,
+            log_debug=logger.debug,
         )
 
     async def generate(
