@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import importlib.metadata
@@ -25,6 +26,7 @@ try:
         build_onebot_get_msg_fn,
         call_onebot_action,
         can_reload_plugin,
+        defang_text_urls_for_qq_official,
         detect_platform_type,
         extract_command_tail,
         extract_event_umo,
@@ -33,6 +35,7 @@ try:
         extract_sender_id,
         extract_submission_parts,
         extract_submission_parts_async,
+        format_public_url_for_platform,
         get_platform_meta_pair,
         get_plugin_reload_manager,
         get_provider_id,
@@ -41,6 +44,7 @@ try:
         is_bot_admin,
         is_group_or_bot_admin,
         is_provider_registered,
+        is_qq_official_platform,
         list_platform_instances,
         normalize_chat_node,
         provider_supports_modalities,
@@ -56,6 +60,7 @@ except ImportError:
         build_onebot_get_msg_fn,
         call_onebot_action,
         can_reload_plugin,
+        defang_text_urls_for_qq_official,
         detect_platform_type,
         extract_command_tail,
         extract_event_umo,
@@ -64,6 +69,7 @@ except ImportError:
         extract_sender_id,
         extract_submission_parts,
         extract_submission_parts_async,
+        format_public_url_for_platform,
         get_platform_meta_pair,
         get_plugin_reload_manager,
         get_provider_id,
@@ -72,6 +78,7 @@ except ImportError:
         is_bot_admin,
         is_group_or_bot_admin,
         is_provider_registered,
+        is_qq_official_platform,
         list_platform_instances,
         normalize_chat_node,
         provider_supports_modalities,
@@ -86,8 +93,8 @@ except ImportError:
 PLUGIN_NAME = "astrbot_sowing_discord"
 PLUGIN_DISPLAY_NAME = "搬史自动化"
 PLUGIN_AUTHOR = "Anka"
-PLUGIN_DESC = "搬史自动化 2.0：多源可插拔跨平台群聊搬史插件"
-PLUGIN_VERSION = "2.0.3"
+PLUGIN_DESC = "搬史自动化 2.0：零加群多源可插拔跨平台群聊搬史与读空气破冰插件（支持 OneBot / QQ官方Bot / TG / 微信等）"
+PLUGIN_VERSION = "2.0.4"
 PLUGIN_REPO = "https://github.com/anka-afk/astrbot_sowing_discord"
 MIN_ASTRBOT_VERSION = ">=4.28.2"
 
@@ -376,6 +383,73 @@ def is_aiocqhttp_message_event(event: Any) -> bool:
     return isinstance(event, AiocqhttpMessageEvent)
 
 
+def is_qq_official_message_event(event: Any) -> bool:
+    """检查事件是否来自 AstrBot 的 `qq_official` 或 `qq_official_webhook` 平台适配器。"""
+    if event is None or not callable(getattr(event, "send", None)):
+        return False
+    pname = detect_platform_type("", event=event)
+    if not is_qq_official_platform(pname):
+        return False
+    if not ASTRBOT_AVAILABLE:
+        return True
+    try:
+        from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
+            QQOfficialMessageEvent,
+        )
+
+        if isinstance(event, QQOfficialMessageEvent):
+            return True
+    except ImportError:
+        pass
+    try:
+        from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_event import (
+            QQOfficialWebhookMessageEvent,
+        )
+
+        if isinstance(event, QQOfficialWebhookMessageEvent):
+            return True
+    except ImportError:
+        pass
+    # 兼容轻量测试替身事件
+    return not type(event).__module__.startswith("astrbot.")
+
+
+async def send_via_qq_official_event(event: Any, chain: Any) -> None:
+    """复用触发指令的 QQ 官方机器人事件上下文被动回复（零主动推送配额消耗，保护 send_buffer）。"""
+    if hasattr(chain, "use_markdown_"):
+        chain.use_markdown_ = False
+
+    lock = None
+    get_extra = getattr(event, "get_extra", None)
+    set_extra = getattr(event, "set_extra", None)
+    if callable(get_extra) and callable(set_extra):
+        try:
+            lock = get_extra("_sowing_qq_official_send_lock")
+        except TypeError:
+            lock = None
+        if not isinstance(lock, asyncio.Lock):
+            lock = asyncio.Lock()
+            try:
+                set_extra("_sowing_qq_official_send_lock", lock)
+            except Exception:
+                pass
+
+    async def _do_send() -> None:
+        has_buffer = hasattr(event, "send_buffer")
+        buffered = getattr(event, "send_buffer", None)
+        try:
+            await event.send(chain)
+        finally:
+            if has_buffer:
+                event.send_buffer = buffered
+
+    if isinstance(lock, asyncio.Lock):
+        async with lock:
+            await _do_send()
+    else:
+        await _do_send()
+
+
 def resolve_plugin_data_dir(
     plugin_name: str = PLUGIN_NAME,
     explicit_data_dir: Optional[str | Path] = None,
@@ -631,6 +705,9 @@ async def send_message_compat(
                     exc,
                 )
 
+    if is_qq_official_platform(platform_name) and hasattr(chain, "use_markdown_"):
+        chain.use_markdown_ = False
+
     send_fn = getattr(context, "send_message", None)
     if not callable(send_fn):
         raise RuntimeError("AstrBot context does not provide send_message()")
@@ -677,6 +754,7 @@ __all__ = [
     "call_onebot_action",
     "can_reload_plugin",
     "consume_cached_migration_report",
+    "defang_text_urls_for_qq_official",
     "detect_platform_type",
     "extract_command_tail",
     "extract_event_umo",
@@ -687,6 +765,7 @@ __all__ = [
     "extract_submission_parts",
     "extract_submission_parts_async",
     "filter",
+    "format_public_url_for_platform",
     "get_astrbot_config_path",
     "get_astrbot_data_path",
     "get_astrbot_plugin_data_path",
@@ -701,6 +780,8 @@ __all__ = [
     "is_bot_admin",
     "is_group_or_bot_admin",
     "is_provider_registered",
+    "is_qq_official_message_event",
+    "is_qq_official_platform",
     "list_platform_instances",
     "logger",
     "normalize_chat_node",
@@ -717,5 +798,6 @@ __all__ = [
     "resolve_session_umo",
     "save_plugin_config",
     "send_message_compat",
+    "send_via_qq_official_event",
     "stop_event_propagation",
 ]

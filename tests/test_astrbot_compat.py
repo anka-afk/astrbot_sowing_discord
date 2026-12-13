@@ -184,7 +184,7 @@ def test_metadata_yaml_declares_v430_marketplace_category() -> None:
     root = Path(__file__).resolve().parents[1]
     metadata = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
     assert metadata["name"] == PLUGIN_NAME == "astrbot_sowing_discord"
-    assert metadata["version"] == PLUGIN_VERSION == "2.0.3"
+    assert metadata["version"] == PLUGIN_VERSION == "2.0.4"
     assert metadata["repo"] == PLUGIN_REPO
     assert metadata["category"] == "entertainment"
     assert metadata["category"] in RECOMMENDED_PLUGIN_CATEGORIES
@@ -193,6 +193,16 @@ def test_metadata_yaml_declares_v430_marketplace_category() -> None:
     assert metadata["astrbot_version"] == MIN_ASTRBOT_VERSION == ">=4.28.2"
     assert metadata["social_link"]
     assert isinstance(metadata["tags"], list) and metadata["tags"]
+    assert isinstance(metadata["support_platforms"], list)
+    for expected_plat in (
+        "aiocqhttp",
+        "qq_official",
+        "qq_official_webhook",
+        "telegram",
+        "discord",
+        "weixin_oc",
+    ):
+        assert expected_plat in metadata["support_platforms"]
 
     logo_file = root / "logo.png"
     assert logo_file.is_file()
@@ -791,4 +801,235 @@ async def test_multiword_commands_quoted_submit_forward_and_notice_routing(
         assert plugin.db.get_stats()["cached_items"] == 1
     finally:
         await plugin.terminate()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_qq_official_passive_delivery_webp_transcode_url_defang_and_openid_routing(
+    tmp_path: Path,
+) -> None:
+    app = web.Application()
+    buf = io.BytesIO()
+    PILImage.new("RGB", (10, 10), color=(90, 160, 230)).save(buf, format="WEBP")
+    webp_bytes = buf.getvalue()
+
+    async def h_img(_r: web.Request) -> web.Response:
+        return web.Response(body=webp_bytes, content_type="image/webp")
+
+    app.router.add_get("/slice.webp", h_img)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    origin = f"http://127.0.0.1:{port}"
+
+    @dataclass
+    class _Meta:
+        id: str
+        name: str
+
+    class _FakePlatform:
+        def __init__(self, pid: str, name: str):
+            self._meta = _Meta(id=pid, name=name)
+
+        def meta(self) -> _Meta:
+            return self._meta
+
+    plat_onebot = _FakePlatform("napcat_1", "aiocqhttp")
+    plat_qq_off = _FakePlatform("qq_bot_pro", "qq_official")
+    plat_weixin = _FakePlatform("wx_personal", "weixin_oc")
+
+    proactive_sent: list[tuple[str, Any]] = []
+
+    class _CtxMixed:
+        platform_manager = SimpleNamespace(
+            get_insts=lambda: [plat_onebot, plat_qq_off, plat_weixin]
+        )
+
+        def get_platform_inst(self, pid: str) -> Any:
+            for p in (plat_onebot, plat_qq_off, plat_weixin):
+                if p.meta().id == pid:
+                    return p
+            return None
+
+        async def send_message(self, umo: str, chain: Any) -> bool:
+            proactive_sent.append((umo, chain))
+            return True
+
+    ctx = _CtxMixed()
+
+    # 1. 32-char hex group_openid routes automatically to qq_official (`qq_bot_pro`), while numeric ID routes to OneBot
+    hex_openid = "9E8F7A6B5C4D3E2F1A0B9C8D7E6F5A4B"
+    assert (
+        resolve_session_umo(hex_openid, context=ctx)
+        == f"qq_bot_pro:GroupMessage:{hex_openid}"
+    )
+    assert (
+        resolve_session_umo("123456789", context=ctx)
+        == "napcat_1:GroupMessage:123456789"
+    )
+    assert detect_platform_type(hex_openid, context=None) == "qq_official"
+
+    # 2. QQ Guild channel admin recognition (`raw_message.member.roles`) & QQ Official mention stripping
+    guild_event = SimpleNamespace(
+        unified_msg_origin="qq_bot_pro:GroupMessage:channel_77",
+        message_str='<qqbot-at-user id="bot123" /> /史库 屏蔽 添加 剧透',
+        role="member",
+        is_admin=lambda: False,
+        get_sender_id=lambda: "guild_user_1",
+        message_obj=SimpleNamespace(
+            sender=SimpleNamespace(user_id="guild_user_1", role=""),
+            raw_message=SimpleNamespace(
+                member=SimpleNamespace(roles=["1", "5"])  # 5 = 子频道管理员
+            ),
+        ),
+    )
+    assert astrbot_compat.is_group_or_bot_admin(guild_event, context=ctx) is True
+    assert (
+        astrbot_compat.extract_command_tail(guild_event, ("史库",))
+        == "屏蔽 添加 剧透"
+    )
+
+    # 3. Passive `event.send` reuse on `qq_official` + WebP->JPG local transcode + `send_buffer` preservation + URL defang retry
+    cache = MediaCache(tmp_path / "qq_off_cache", trusted_origins=[origin])
+    sink = AstrBotSink(
+        context=ctx,
+        media_cache=cache,
+        qq_native_forward=True,  # Must NOT try OneBot forward on qq_official!
+        trusted_origins=[origin],
+    )
+
+    event_sent_chains: list[Any] = []
+    reject_raw_url_once = True
+
+    class _FakeQQOfficialEvent:
+        def __init__(self) -> None:
+            self.unified_msg_origin = f"qq_bot_pro:GroupMessage:{hex_openid}"
+            self.send_buffer = "preserved_stream_buffer"
+            self._extras: dict[str, Any] = {}
+
+        def get_platform_name(self) -> str:
+            return "qq_official"
+
+        def get_extra(self, key: str, default: Any = None) -> Any:
+            return self._extras.get(key, default)
+
+        def set_extra(self, key: str, val: Any) -> None:
+            self._extras[key] = val
+
+        async def send(self, chain: Any) -> None:
+            nonlocal reject_raw_url_once
+            for comp in chain.chain:
+                if (
+                    isinstance(comp, Plain)
+                    and "https://" in comp.text
+                    and reject_raw_url_once
+                ):
+                    reject_raw_url_once = False
+                    raise RuntimeError("code=40054010 不允许发送未备案URL")
+            event_sent_chains.append(chain)
+
+    monkeypatch_event = _FakeQQOfficialEvent()
+
+    try:
+        chat_and_link_item = MemeItem(
+            id="qq-off-1",
+            blocks=[
+                MemeBlock(
+                    type="chat_record",
+                    rendered_images=[RenderedImage(url=f"{origin}/slice.webp")],
+                    messages=[
+                        ChatMessageNode(
+                            sender_alias="群友A",
+                            content=[ChatContentPart(type="text", text="官方Bot也能发切片")],
+                        )
+                    ],
+                ),
+                MemeBlock(
+                    type="video_link",
+                    platform="bilibili",
+                    title="好活视频",
+                    url="https://www.bilibili.com/video/BV1xx411c7mD",
+                ),
+            ],
+        )
+
+        # Manual command trigger (`event` provided) -> reuses `event.send`, does NOT call `ctx.send_message`!
+        res_passive = await sink.deliver(
+            chat_and_link_item,
+            monkeypatch_event.unified_msg_origin,
+            commentary="AI暖场吐槽",
+            event=monkeypatch_event,
+        )
+        assert res_passive.ok is True
+        assert res_passive.used_native_forward is False
+        assert len(proactive_sent) == 0
+        assert len(event_sent_chains) == 1
+        assert monkeypatch_event.send_buffer == "preserved_stream_buffer"
+
+        delivered_chain = event_sent_chains[0]
+        assert delivered_chain.use_markdown_ is False
+        img_comps = [
+            c for c in delivered_chain.chain if type(c).__name__.lower() == "image"
+        ]
+        assert len(img_comps) == 1
+        local_jpg = extract_image_local_path(img_comps[0])
+        assert local_jpg is not None and local_jpg.exists() and local_jpg.suffix == ".jpg"
+
+        # Verify raw URL was automatically defanged on retry after `不允许发送未备案URL`!
+        plain_texts = [
+            c.text for c in delivered_chain.chain if isinstance(c, Plain)
+        ]
+        assert any("www(.)bilibili(.)com/video/BV1xx411c7mD" in t for t in plain_texts)
+        assert not any("https://" in t for t in plain_texts)
+
+        # Ambient proactive delivery (`event=None`) -> routes via `ctx.send_message` with `use_markdown_ = False`,
+        # and `weixin_oc` also downloads & transcodes WebP -> local `.jpg`!
+        simple_webp_item = MemeItem(
+            id="wx-oc-1",
+            blocks=[MemeBlock(type="image", url=f"{origin}/slice.webp", mime="image/webp")],
+        )
+        res_proactive_qq = await sink.deliver(
+            simple_webp_item, f"qq_bot_pro:GroupMessage:{hex_openid}"
+        )
+        assert res_proactive_qq.ok is True
+        assert len(proactive_sent) == 1
+        assert proactive_sent[0][1].use_markdown_ is False
+
+        res_wx_oc = await sink.deliver(
+            simple_webp_item, "wx_personal:GroupMessage:wx_room_1"
+        )
+        assert res_wx_oc.ok is True
+        wx_jpg = extract_image_local_path(proactive_sent[1][1].chain[0])
+        assert wx_jpg is not None and wx_jpg.exists() and wx_jpg.suffix == ".jpg"
+
+        # 4. `/史库 状态` & unauthorized hint on `qq_official` defang URLs and show OpenID guidance
+        plugin = SowingDiscordPlugin(
+            context=ctx,
+            config={"official_hub_enabled": False},
+            data_dir=tmp_path / "p_qq_off",
+            start_background_tasks=False,
+        )
+        try:
+            status_text = plugin.admin_handler.handle(
+                f"qq_bot_pro:GroupMessage:{hex_openid}",
+                "状态",
+                is_authorized=False,
+                platform_name="qq_official",
+            )
+            assert "banshi(.)ankaanka(.)org" in status_text
+            assert "https://" not in status_text
+
+            unauth_text = plugin.admin_handler.handle(
+                f"qq_bot_pro:GroupMessage:{hex_openid}",
+                "开关 关",
+                is_authorized=False,
+                platform_name="qq_official",
+            )
+            assert "OpenID" in unauth_text and "admins_id" in unauth_text
+        finally:
+            await plugin.terminate()
+    finally:
+        await cache.close()
         await runner.cleanup()

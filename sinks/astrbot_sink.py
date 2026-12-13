@@ -16,9 +16,13 @@ try:
         build_file_image,
         build_url_image,
         call_onebot_action,
+        defang_text_urls_for_qq_official,
         detect_platform_type,
+        is_qq_official_message_event,
+        is_qq_official_platform,
         resolve_onebot_client,
         send_message_compat,
+        send_via_qq_official_event,
     )
     from ..models.meme import MemeBlock, MemeItem
     from ..utils.net_safety import is_public_http_url_literal
@@ -30,9 +34,13 @@ except ImportError:
         build_file_image,
         build_url_image,
         call_onebot_action,
+        defang_text_urls_for_qq_official,
         detect_platform_type,
+        is_qq_official_message_event,
+        is_qq_official_platform,
         resolve_onebot_client,
         send_message_compat,
+        send_via_qq_official_event,
     )
     from models.meme import MemeBlock, MemeItem
     from utils.net_safety import is_public_http_url_literal
@@ -40,8 +48,25 @@ except ImportError:
 from .media_cache import MediaCache
 
 # Platforms where external URL images are unreliable or WebP needs JPEG fallback
-_LOCAL_DOWNLOAD_PLATFORMS = ("wechat", "gewechat", "wechatpad", "wecom", "wx")
-_WEBP_DEGRADE_PLATFORMS = ("wechat", "gewechat", "wechatpad", "wecom", "wx")
+# (includes QQ Official Bot where `/files` only officially accepts PNG/JPG/GIF & Guild channels require local file_image)
+_LOCAL_DOWNLOAD_PLATFORMS = (
+    "wechat",
+    "weixin",
+    "gewechat",
+    "wechatpad",
+    "wecom",
+    "wx",
+    "qq_official",
+)
+_WEBP_DEGRADE_PLATFORMS = (
+    "wechat",
+    "weixin",
+    "gewechat",
+    "wechatpad",
+    "wecom",
+    "wx",
+    "qq_official",
+)
 
 
 @dataclass
@@ -57,9 +82,9 @@ SendCallable = Callable[[str, Any], Awaitable[Any]]
 ForwardCallable = Callable[[str, list[dict[str, Any]]], Awaitable[Any]]
 
 
-def detect_platform(group_umo: str, context: Any = None) -> str:
+def detect_platform(group_umo: str, context: Any = None, event: Any = None) -> str:
     """Resolve canonical lowercase adapter type name across AstrBot >= 4.28.2 (`platform_id` / UMO)."""
-    return detect_platform_type(group_umo, context=context)
+    return detect_platform_type(group_umo, context=context, event=event)
 
 
 def extract_group_id(group_umo: str) -> str:
@@ -74,11 +99,17 @@ def _extract_msg_id(send_result: Any) -> str:
     if isinstance(send_result, int):
         return str(send_result)
     if isinstance(send_result, Mapping):
-        mid = send_result.get("message_id") or send_result.get("msg_id") or ""
+        mid = (
+            send_result.get("message_id")
+            or send_result.get("msg_id")
+            or send_result.get("id")
+            or ""
+        )
         if not mid and isinstance(send_result.get("data"), Mapping):
             mid = (
                 send_result["data"].get("message_id")
                 or send_result["data"].get("msg_id")
+                or send_result["data"].get("id")
                 or ""
             )
         return str(mid)
@@ -276,14 +307,71 @@ class AstrBotSink:
 
         if not components:
             return []
-        return [MessageChain(chain=components)]
+        chain = MessageChain(chain=components)
+        if is_qq_official_platform(platform):
+            chain.use_markdown_ = False
+        return [chain]
 
-    async def _send_chain(self, group_umo: str, chain: MessageChain) -> Any:
+    @staticmethod
+    def _defang_chain_urls_if_needed(chain: MessageChain) -> Optional[MessageChain]:
+        changed = False
+        new_components: list[Any] = []
+        for comp in getattr(chain, "chain", None) or ():
+            if isinstance(comp, Plain):
+                raw_text = getattr(comp, "text", "") or ""
+                defanged = defang_text_urls_for_qq_official(raw_text)
+                if defanged != raw_text:
+                    changed = True
+                    new_components.append(Plain(defanged))
+                    continue
+            new_components.append(comp)
+        if not changed:
+            return None
+        fallback_chain = MessageChain(chain=new_components)
+        fallback_chain.use_markdown_ = False
+        return fallback_chain
+
+    async def _send_chain_once(
+        self,
+        group_umo: str,
+        chain: MessageChain,
+        *,
+        platform: str = "",
+        event: Any = None,
+    ) -> Any:
         if self._send_fn is not None:
             return await self._send_fn(group_umo, chain)
+        if is_qq_official_platform(platform) and is_qq_official_message_event(event):
+            await send_via_qq_official_event(event, chain)
+            return None
         if self.context is not None:
             return await send_message_compat(self.context, group_umo, chain)
         raise RuntimeError("No AstrBot context or send_fn configured for AstrBotSink")
+
+    async def _send_chain(
+        self,
+        group_umo: str,
+        chain: MessageChain,
+        *,
+        platform: str = "",
+        event: Any = None,
+    ) -> Any:
+        try:
+            return await self._send_chain_once(
+                group_umo, chain, platform=platform, event=event
+            )
+        except Exception as exc:
+            if is_qq_official_platform(platform):
+                defanged_chain = self._defang_chain_urls_if_needed(chain)
+                if defanged_chain is not None:
+                    logger.info(
+                        "QQ Official rejected message with raw URL (%s); retrying with defanged URL",
+                        exc,
+                    )
+                    return await self._send_chain_once(
+                        group_umo, defanged_chain, platform=platform, event=event
+                    )
+            raise
 
     async def deliver(
         self,
@@ -291,9 +379,10 @@ class AstrBotSink:
         group_umo: str,
         *,
         commentary: Optional[str] = None,
+        event: Any = None,
     ) -> DeliveryResult:
-        """Deliver MemeItem to group_umo with QQ native-forward optional path + image fallback."""
-        platform = detect_platform(group_umo, self.context)
+        """Deliver MemeItem to group_umo across OneBot, QQ Official, WeChat, Telegram, Discord, etc."""
+        platform = detect_platform(group_umo, self.context, event=event)
         used_native_forward = False
         first_msg_id = ""
         chains_sent = 0
@@ -333,7 +422,9 @@ class AstrBotSink:
 
         try:
             for chain in chains:
-                res = await self._send_chain(group_umo, chain)
+                res = await self._send_chain(
+                    group_umo, chain, platform=platform, event=event
+                )
                 chains_sent += 1
                 if not first_msg_id:
                     first_msg_id = _extract_msg_id(res)

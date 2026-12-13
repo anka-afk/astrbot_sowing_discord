@@ -15,6 +15,7 @@ __all__ = [
     "build_onebot_get_msg_fn",
     "call_onebot_action",
     "can_reload_plugin",
+    "defang_text_urls_for_qq_official",
     "detect_platform_type",
     "extract_command_tail",
     "extract_event_umo",
@@ -23,6 +24,7 @@ __all__ = [
     "extract_sender_id",
     "extract_submission_parts",
     "extract_submission_parts_async",
+    "format_public_url_for_platform",
     "get_platform_meta_pair",
     "get_plugin_reload_manager",
     "get_provider_id",
@@ -31,6 +33,7 @@ __all__ = [
     "is_bot_admin",
     "is_group_or_bot_admin",
     "is_provider_registered",
+    "is_qq_official_platform",
     "list_platform_instances",
     "normalize_chat_node",
     "provider_supports_modalities",
@@ -43,8 +46,11 @@ __all__ = [
 ]
 
 _DEFAULT_MODEL_CONFIG_KEYS = ("model", "model_name", "chat_model")
-_LEADING_AT_RE = re.compile(r"^(?:@\S+\s+)+")
+_LEADING_AT_RE = re.compile(r"^(?:(?:<qqbot-at-[^>]+/>|<@!?[^>]+>|@\S+)\s*)+")
 _COMMON_WAKE_PREFIXES = ("/", "!", "！", ".", "。", "#", "~")
+_HEX_OPENID_RE = re.compile(r"^[0-9A-Fa-f]{24,64}$")
+_TEXT_URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+)(/[^\s]*)?", re.IGNORECASE)
+_QQ_GUILD_ADMIN_ROLE_IDS = frozenset({"2", "4", "5"})
 
 
 # ---------------------------------------------------------------------------
@@ -301,9 +307,39 @@ def detect_platform_type(
 
     if ":" in group_umo:
         return group_umo.split(":", 1)[0].strip().lower()
-    if group_umo.strip().isdigit():
+    clean_umo = group_umo.strip()
+    if clean_umo.isdigit():
         return "aiocqhttp"
+    if _HEX_OPENID_RE.match(clean_umo) and not clean_umo.isdigit():
+        return "qq_official"
     return "unknown"
+
+
+def is_qq_official_platform(platform_name: str) -> bool:
+    """判断平台类型名称是否属于 QQ 官方机器人适配器（WebSocket 或 Webhook）。"""
+    return bool(
+        platform_name and platform_name.strip().lower().startswith("qq_official")
+    )
+
+
+def defang_text_urls_for_qq_official(text: str) -> str:
+    """将文本中的直连 HTTP(S) URL 转为无协议圆点脱敏形式，避免未加白官方 Bot 发送被拒。"""
+    if not text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        host = match.group(1).replace(".", "(.)")
+        path = match.group(2) or ""
+        return f"{host}{path}"
+
+    return _TEXT_URL_RE.sub(_repl, text)
+
+
+def format_public_url_for_platform(url: str, platform_name: str = "") -> str:
+    """按目标平台格式化展示用网址：QQ 官方机器人自动脱敏域名圆点，其余平台保留原链接。"""
+    if is_qq_official_platform(platform_name):
+        return defang_text_urls_for_qq_official(url)
+    return url
 
 
 def resolve_platform_adapter(
@@ -366,7 +402,17 @@ def resolve_session_umo(
     insts = list_platform_instances(context)
 
     if ":" not in clean:
-        chosen = resolve_platform_adapter(context, adapter_name="aiocqhttp")
+        looks_like_qq_openid = bool(_HEX_OPENID_RE.match(clean) and not clean.isdigit())
+        adapter_order = (
+            ("qq_official", "qq_official_webhook", "aiocqhttp")
+            if looks_like_qq_openid
+            else ("aiocqhttp", "qq_official", "qq_official_webhook")
+        )
+        chosen = None
+        for candidate_adapter in adapter_order:
+            chosen = resolve_platform_adapter(context, adapter_name=candidate_adapter)
+            if chosen is not None:
+                break
         if chosen is None and len(insts) == 1:
             chosen = insts[0]
         if chosen is not None:
@@ -374,7 +420,8 @@ def resolve_session_umo(
             prefix = p_id or p_name
             if prefix:
                 return f"{prefix}:{default_message_type}:{clean}"
-        return f"aiocqhttp:{default_message_type}:{clean}"
+        default_prefix = "qq_official" if looks_like_qq_openid else "aiocqhttp"
+        return f"{default_prefix}:{default_message_type}:{clean}"
 
     parts = clean.split(":", 2)
     if len(parts) != 3 or not insts:
@@ -696,6 +743,13 @@ def is_group_or_bot_admin(event: Any, context: Any = None) -> bool:
             if isinstance(raw_sender, Mapping):
                 raw_role = str(raw_sender.get("role", "") or "").strip().lower()
                 if raw_role in ("owner", "admin"):
+                    return True
+        elif raw is not None:
+            # QQ 官方频道机器人：raw_message.member.roles 包含 4(频道主) / 2(超管) / 5(子频道管理员)
+            member = getattr(raw, "member", None)
+            roles = getattr(member, "roles", None) if member is not None else None
+            if isinstance(roles, (list, tuple, set, frozenset)):
+                if any(str(r).strip() in _QQ_GUILD_ADMIN_ROLE_IDS for r in roles):
                     return True
 
     return False

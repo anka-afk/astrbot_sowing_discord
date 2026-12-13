@@ -22,6 +22,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import sys
 from typing import Any, Optional
 import warnings
 
@@ -772,7 +773,551 @@ async def test_real_astrbot_full_end_to_end_pipeline(
         star_handlers_registry.clear()
         for h in saved_handlers:
             star_handlers_registry.append(h)
+        for mod_key in list(sys.modules):
+            if mod_key in ("data", "data.plugins") or mod_key.startswith(
+                "data.plugins.astrbot_sowing_discord"
+            ):
+                sys.modules.pop(mod_key, None)
         await onebot_adapter.terminate()
+        if hasattr(astr_db, "engine"):
+            await astr_db.engine.dispose()
+        await runner.cleanup()
+
+
+@pytest.mark.skipif(
+    not ASTRBOT_AVAILABLE,
+    reason="真实 AstrBot QQ 官方机器人端到端测试仅在安装 AstrBot 的环境中执行",
+)
+@pytest.mark.asyncio
+async def test_real_qq_official_adapter_end_to_end_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实 `QQOfficialPlatformAdapter` + `QQOfficialMessageEvent` + 9 阶段 `PipelineScheduler` 全链路测试。"""
+    import base64
+
+    pytest.importorskip("botpy")
+    from botpy.types.message import Media
+
+    from astrbot.api.platform import MessageType
+    from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
+    from astrbot.core.config.astrbot_config import AstrBotConfig as RealAstrBotConfig
+    from astrbot.core.conversation_mgr import ConversationManager
+    from astrbot.core.db.sqlite import SQLiteDatabase
+    from astrbot.core.persona_mgr import PersonaManager
+    from astrbot.core.pipeline.context import PipelineContext
+    from astrbot.core.pipeline.scheduler import PipelineScheduler
+    from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
+        QQOfficialMessageEvent,
+    )
+    from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (
+        PatchedGroupMessage,
+        QQOfficialPlatformAdapter,
+    )
+    from astrbot.core.platform_message_history_mgr import PlatformMessageHistoryManager
+    from astrbot.core.provider.entities import (
+        LLMResponse,
+        ProviderMetaData,
+        ProviderType,
+    )
+    from astrbot.core.provider.provider import Provider
+    from astrbot.core.star.context import Context as RealContext
+    from astrbot.core.star.star import star_map, star_registry
+    from astrbot.core.star.star_handler import star_handlers_registry
+    from astrbot.core.star.star_manager import PluginManager
+    from astrbot.core.umop_config_router import UmopConfigRouter
+    from astrbot.core.utils.shared_preferences import SharedPreferences
+
+    # 1. 启动返回 WebP 聊天记录切片图的本地测试 Hub
+    webp_buf = io.BytesIO()
+    PILImage.new("RGB", (16, 16), color=(60, 140, 210)).save(webp_buf, format="WEBP")
+    webp_bytes = webp_buf.getvalue()
+
+    hub_state: dict[str, Any] = {"uploads": [], "submissions": [], "origin": ""}
+    app = web.Application()
+
+    async def h_meta(_r: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "hub_id": "official-main",
+                "schema_version": "1.0",
+                "capabilities": {"video_file": False, "feedback": True},
+                "limits": {"max_image_bytes": 10_485_760},
+            }
+        )
+
+    async def h_chal(_r: web.Request) -> web.Response:
+        return web.json_response(
+            {"challenge_id": "qq-c", "nonce_prefix": "qq-p", "difficulty_bits": 4}
+        )
+
+    async def h_reg(_r: web.Request) -> web.Response:
+        return web.json_response({"instance_id": "qq-i", "instance_token": "qq-tok"})
+
+    async def h_feed(_r: web.Request) -> web.Response:
+        orig = hub_state["origin"]
+        return web.json_response(
+            {
+                "items": [
+                    {
+                        "schema_version": "1.0",
+                        "id": "01JQQOFFCHAT",
+                        "seq": 1,
+                        "hub_id": "official-main",
+                        "title": "官方Bot聊天切片",
+                        "summary": "WebP切片自动转码JPG投递",
+                        "tags": ["聊天记录"],
+                        "nsfw_level": 0,
+                        "score": 95.0,
+                        "blocks": [
+                            {
+                                "type": "chat_record",
+                                "rendered_images": [
+                                    {
+                                        "url": f"{orig}/media/chat_slice.webp",
+                                        "mime": "image/webp",
+                                    }
+                                ],
+                                "messages": [
+                                    {
+                                        "sender_alias": "群友A",
+                                        "content": [{"type": "text", "text": "官方Bot好活"}],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "schema_version": "1.0",
+                        "id": "01JQQOFFAMBIENT",
+                        "seq": 2,
+                        "hub_id": "official-main",
+                        "title": "读空气主动推送好活",
+                        "summary": "冷场破冰测试",
+                        "tags": ["沙雕"],
+                        "nsfw_level": 0,
+                        "score": 90.0,
+                        "blocks": [
+                            {
+                                "type": "image",
+                                "url": f"{orig}/media/chat_slice.webp",
+                                "mime": "image/webp",
+                            }
+                        ],
+                    },
+                ],
+                "tombstones": [],
+                "next_seq": 3,
+                "has_more": False,
+            }
+        )
+
+    async def h_upload(req: web.Request) -> web.Response:
+        reader = await req.multipart()
+        fld = await reader.next()
+        assert fld is not None
+        hub_state["uploads"].append(await fld.read())
+        return web.json_response(
+            {"media_id": f"qq-m-{len(hub_state['uploads'])}", "duplicate": False}
+        )
+
+    async def h_sub(req: web.Request) -> web.Response:
+        hub_state["submissions"].append(await req.json())
+        return web.json_response({"submission_id": "qq-sub-1", "status": "pending"})
+
+    async def h_media(_r: web.Request) -> web.Response:
+        return web.Response(body=webp_bytes, content_type="image/webp")
+
+    app.router.add_get("/api/v1/meta", h_meta)
+    app.router.add_get("/api/v1/instances/challenge", h_chal)
+    app.router.add_post("/api/v1/instances/register", h_reg)
+    app.router.add_get("/api/v1/feed", h_feed)
+    app.router.add_post("/api/v1/submissions/media", h_upload)
+    app.router.add_post("/api/v1/submissions", h_sub)
+    app.router.add_get("/media/{name}", h_media)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    origin = f"http://127.0.0.1:{port}"
+    hub_state["origin"] = origin
+
+    # 2. 构建隔离 AstrBot 运行时并配置真实 QQOfficialPlatformAdapter（自定义 id='qq_off_main'）
+    group_openid = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+    admin_openid = "F0E1D2C3B4A5968778695A4B3C2D1E0F"
+
+    astrbot_root = tmp_path / "astrbot_qq_off_rt"
+    (astrbot_root / "data" / "plugins").mkdir(parents=True, exist_ok=True)
+    (astrbot_root / "data" / "config").mkdir(parents=True, exist_ok=True)
+    (astrbot_root / "data" / "temp").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ASTRBOT_ROOT", str(astrbot_root))
+    monkeypatch.syspath_prepend(str(astrbot_root))
+
+    plugin_src_root = Path(__file__).resolve().parent.parent
+    shutil.copytree(
+        plugin_src_root,
+        astrbot_root / "data" / "plugins" / "astrbot_sowing_discord",
+        ignore=shutil.ignore_patterns(
+            ".git", ".venv", "__pycache__", ".pytest_cache", "tests"
+        ),
+    )
+    # target_groups 直接填写裸 32 位十六进制 group_openid！
+    (astrbot_root / "data" / "config" / "astrbot_sowing_discord_config.json").write_text(
+        json.dumps(
+            {
+                "official_hub_enabled": True,
+                "official_hub_url": origin,
+                "target_groups": [group_openid],
+                "llm_comment_prob": 1.0,
+                "qq_native_forward": True,
+                "quiet_hours": "00:00-00:00",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8-sig",
+    )
+
+    event_queue: asyncio.Queue[Any] = asyncio.Queue()
+    core_cfg = RealAstrBotConfig(
+        config_path=str(astrbot_root / "data" / "cmd_config.json")
+    )
+    core_cfg["admins_id"] = [admin_openid]
+    core_cfg["wake_prefix"] = ["/"]
+    core_cfg["provider_settings"]["enable"] = False
+
+    astr_db = SQLiteDatabase(str(astrbot_root / "data" / "astrbot_qq_e2e.db"))
+    await astr_db.initialize()
+    local_sp = SharedPreferences(db_helper=astr_db)
+    await local_sp.initialize()
+    import astrbot.core as core_mod
+    import astrbot.core.star.star_manager as sm_mod
+
+    monkeypatch.setattr(sm_mod, "sp", local_sp)
+    if hasattr(core_mod, "sp"):
+        monkeypatch.setattr(core_mod, "sp", local_sp, raising=False)
+
+    ucr = UmopConfigRouter(sp=local_sp)
+    await ucr.initialize()
+    cfg_mgr = AstrBotConfigManager(default_config=core_cfg, ucr=ucr, sp=local_sp)
+    await cfg_mgr.initialize()
+    if len(inspect.signature(ConversationManager).parameters) >= 2:
+        conv_mgr = ConversationManager(astr_db, cfg_mgr)
+    else:
+        conv_mgr = ConversationManager(astr_db)  # type: ignore[call-arg]
+    hist_mgr = PlatformMessageHistoryManager(astr_db)
+    persona_mgr = PersonaManager(astr_db, cfg_mgr)
+    await persona_mgr.initialize()
+
+    class _QQOffProvider(Provider):
+        def __init__(self) -> None:
+            super().__init__(
+                provider_config={
+                    "id": "qq_off_llm",
+                    "type": "openai_chat_completion",
+                    "model": "mock-gpt",
+                },
+                provider_settings={},
+            )
+
+        def get_current_key(self) -> str:
+            return "sk-mock"
+
+        def set_key(self, key: str) -> None:
+            pass
+
+        def get_models(self) -> list[str]:
+            return ["mock-gpt"]
+
+        async def text_chat(
+            self, prompt: str | None = None, **kwargs: Any
+        ) -> LLMResponse:
+            return LLMResponse(role="assistant", completion_text="官方Bot锐评：好活当赏")
+
+        def meta(self) -> ProviderMetaData:
+            return ProviderMetaData(
+                id="qq_off_llm",
+                model="mock-gpt",
+                type="openai_chat_completion",
+                provider_type=ProviderType.CHAT_COMPLETION,
+            )
+
+    e2e_prov = _QQOffProvider()
+
+    class _ProvMgr:
+        def __init__(self, prov: Provider) -> None:
+            from astrbot.core.provider.register import llm_tools
+
+            self.prov = prov
+            self.provider_insts = [prov]
+            self.tts_provider_insts: list[Any] = []
+            self.stt_provider_insts: list[Any] = []
+            self.embedding_provider_insts: list[Any] = []
+            self.inst_map = {prov.meta().id: prov}
+            self.llm_tools = llm_tools
+
+        async def get_provider_by_id(self, pid: str) -> Optional[Provider]:
+            return self.inst_map.get(pid)
+
+        def get_using_provider(
+            self, provider_type: Any = None, umo: Optional[str] = None, **_kw: Any
+        ) -> Optional[Provider]:
+            return (
+                self.prov
+                if provider_type in (None, ProviderType.CHAT_COMPLETION)
+                else None
+            )
+
+        async def get_using_provider_async(
+            self, provider_type: Any = None, umo: Optional[str] = None, **_kw: Any
+        ) -> Optional[Provider]:
+            return (
+                self.prov
+                if provider_type in (None, ProviderType.CHAT_COMPLETION)
+                else None
+            )
+
+    qq_adapter = QQOfficialPlatformAdapter(
+        platform_config={
+            "id": "qq_off_main",
+            "type": "qq_official",
+            "enable": True,
+            "appid": "102030405",
+            "secret": "mock-secret",
+            "enable_group_c2c": True,
+            "enable_guild_direct_message": False,
+        },
+        platform_settings={},
+        event_queue=event_queue,
+    )
+
+    uploaded_images: list[bytes] = []
+    group_api_posts: list[dict[str, Any]] = []
+
+    async def _mock_upload_image(
+        _self: Any, image_base64: str, file_type: int, **kwargs: Any
+    ) -> Media:
+        raw_img = base64.b64decode(image_base64)
+        uploaded_images.append(raw_img)
+        return Media(
+            file_uuid=f"uuid-{len(uploaded_images)}",
+            file_info=f"info-{len(uploaded_images)}",
+            ttl=3600,
+        )
+
+    async def _mock_post_group_message(**kwargs: Any) -> dict[str, Any]:
+        group_api_posts.append(kwargs)
+        return {"id": f"ROBOT1.0_SENT_{len(group_api_posts)}"}
+
+    monkeypatch.setattr(
+        QQOfficialMessageEvent, "upload_group_and_c2c_image", _mock_upload_image
+    )
+    monkeypatch.setattr(
+        qq_adapter.client.api, "post_group_message", _mock_post_group_message
+    )
+
+    from astrbot.core.utils import media_utils
+
+    if hasattr(media_utils, "MediaResolver"):
+        _orig_to_path = media_utils.MediaResolver.to_path
+
+        async def _patched_to_path(self: Any, *a: Any, **kw: Any) -> str:
+            if str(getattr(self, "source", "")).startswith(origin):
+                temp_img = astrbot_root / "data" / "temp" / "qq_off_quoted.webp"
+                temp_img.parent.mkdir(parents=True, exist_ok=True)
+                temp_img.write_bytes(webp_bytes)
+                return str(temp_img.resolve())
+            return await _orig_to_path(self, *a, **kw)
+
+        monkeypatch.setattr(media_utils.MediaResolver, "to_path", _patched_to_path)
+
+    class _FakePlatformMgr:
+        platform_insts = [qq_adapter]
+
+        def get_insts(self) -> list[Any]:
+            return self.platform_insts
+
+    real_ctx = RealContext(
+        event_queue=event_queue,
+        config=core_cfg,
+        db=astr_db,
+        provider_manager=_ProvMgr(e2e_prov),  # type: ignore[arg-type]
+        platform_manager=_FakePlatformMgr(),
+        conversation_manager=conv_mgr,
+        message_history_manager=hist_mgr,
+        persona_manager=persona_mgr,
+        astrbot_config_mgr=cfg_mgr,
+        knowledge_base_manager=None,  # type: ignore[arg-type]
+        cron_manager=None,  # type: ignore[arg-type]
+    )
+
+    saved_star_map = dict(star_map)
+    saved_star_reg = list(star_registry)
+    saved_handlers = list(star_handlers_registry)
+    star_map.clear()
+    star_registry.clear()
+    star_handlers_registry.clear()
+
+    pm = PluginManager(context=real_ctx, config=core_cfg)
+    pm.plugin_store_path = str(astrbot_root / "data" / "plugins")
+    pm.plugin_config_path = str(astrbot_root / "data" / "config")
+
+    pipe_kwargs: dict[str, Any] = {
+        "astrbot_config": core_cfg,
+        "plugin_manager": pm,
+        "astrbot_config_id": "default",
+        "db_helper": astr_db,
+    }
+    if "agent_runtimes" in inspect.signature(PipelineContext).parameters:
+        pipe_kwargs["agent_runtimes"] = {"astrbot": object()}
+    scheduler = PipelineScheduler(PipelineContext(**pipe_kwargs))
+    await scheduler.initialize()
+
+    async def _dispatch_qq_official_group_msg(payload_d: dict[str, Any]) -> Any:
+        qq_msg = PatchedGroupMessage(qq_adapter.client.api, "evt-1", payload_d)
+        abm = await QQOfficialPlatformAdapter._parse_from_qqofficial(
+            qq_msg,
+            MessageType.GROUP_MESSAGE,
+            force_group_mention=True,
+            bot=None,
+        )
+        abm.group_id = qq_msg.group_openid
+        abm.session_id = abm.group_id
+        qq_adapter.remember_session_scene(abm.session_id, "group")
+        qq_adapter.remember_session_message_id(abm.session_id, abm.message_id)
+        astr_ev = qq_adapter.create_event(abm)
+        await scheduler.execute(astr_ev)
+        return astr_ev
+
+    try:
+        ok, err = await pm.load(specified_dir_name="astrbot_sowing_discord")
+        assert ok is True, f"PluginManager.load failed: {err}"
+        loaded_meta = real_ctx.get_registered_star("astrbot_sowing_discord")
+        assert loaded_meta is not None and loaded_meta.star_cls is not None
+        live_plugin = loaded_meta.star_cls
+        await live_plugin.sync_all_sources()
+
+        # 1. `@Bot /来坨史 聊天记录` -> 复用触发消息 passive `msg_id` + WebP 自动转码为真实 JPEG 上传！
+        await _dispatch_qq_official_group_msg(
+            {
+                "id": "ROBOT1.0_TRIGGER_PULL",
+                "group_openid": group_openid,
+                "content": '<qqbot-at-user id="BOT_SELF" /> /来坨史 聊天记录',
+                "timestamp": "2026-12-13T13:50:00+08:00",
+                "author": {
+                    "id": admin_openid,
+                    "member_openid": admin_openid,
+                    "member_nickname": "AdminUser",
+                },
+                "mentions": [{"id": "BOT_SELF", "username": "Bot", "is_you": True}],
+                "attachments": [],
+            }
+        )
+        assert len(uploaded_images) == 1
+        # WebP 切片已被 MediaCache 转码为标准 JPEG（FF D8 FF 魔数）上传至 QQ 官方接口！
+        assert uploaded_images[0][:3] == b"\xff\xd8\xff"
+        assert len(group_api_posts) == 1
+        assert group_api_posts[0]["group_openid"] == group_openid
+        assert group_api_posts[0]["msg_id"] == "ROBOT1.0_TRIGGER_PULL"
+        assert group_api_posts[0]["msg_type"] == 7
+        assert "官方Bot锐评" in (group_api_posts[0].get("content") or "")
+
+        # 2. `@Bot /史库 状态` -> 域名圆点自动脱敏为 `banshi(.)ankaanka(.)org`，避免未备案链接拦截
+        await _dispatch_qq_official_group_msg(
+            {
+                "id": "ROBOT1.0_TRIGGER_STATUS",
+                "group_openid": group_openid,
+                "content": '<qqbot-at-user id="BOT_SELF" /> /史库 状态',
+                "timestamp": "2026-12-13T13:50:10+08:00",
+                "author": {
+                    "id": "NORMAL_MEMBER_OPENID",
+                    "member_openid": "NORMAL_MEMBER_OPENID",
+                    "member_nickname": "MemberUser",
+                },
+                "mentions": [{"id": "BOT_SELF", "username": "Bot", "is_you": True}],
+                "attachments": [],
+            }
+        )
+        status_payload = group_api_posts[-1]
+        status_body = status_payload.get("content") or str(
+            status_payload.get("markdown") or ""
+        )
+        assert "banshi(.)ankaanka(.)org" in status_body
+        assert "https://" not in status_body
+
+        # 3. 引用图文 `@Bot /投稿 #官方Bot 群友神回复`（QQ 官方 message_type=103 引用载荷）
+        await _dispatch_qq_official_group_msg(
+            {
+                "id": "ROBOT1.0_TRIGGER_SUBMIT",
+                "group_openid": group_openid,
+                "message_type": 103,
+                "msg_elements": [
+                    {
+                        "id": "QUOTED_QQ_MSG_1",
+                        "content": "QQ官方群里的逆天好活",
+                        "attachments": [
+                            {
+                                "content_type": "image/webp",
+                                "url": f"{origin}/media/chat_slice.webp",
+                                "filename": "chat_slice.webp",
+                            }
+                        ],
+                    }
+                ],
+                "content": '<qqbot-at-user id="BOT_SELF" /> /投稿 #官方Bot 群友神回复',
+                "timestamp": "2026-12-13T13:50:20+08:00",
+                "author": {
+                    "id": admin_openid,
+                    "member_openid": admin_openid,
+                    "member_nickname": "AdminUser",
+                },
+                "mentions": [{"id": "BOT_SELF", "username": "Bot", "is_you": True}],
+                "attachments": [],
+            }
+        )
+        assert len(hub_state["uploads"]) == 1
+        assert len(hub_state["submissions"]) == 1
+        assert hub_state["submissions"][0]["tags"] == ["官方Bot"]
+        assert hub_state["submissions"][0]["title"] == "群友神回复"
+
+        # 4. 读空气主动破冰：配置中的裸 32 位十六进制 `group_openid` 自动路由至 `qq_off_main:GroupMessage:<openid>`
+        expected_umo = f"qq_off_main:GroupMessage:{group_openid}"
+        live_plugin.db.upsert_group_settings(
+            expected_umo,
+            defaults=live_plugin.default_group_settings,
+            cooldown_sec=0,
+        )
+        twenty_min_ago = (datetime.now() - timedelta(minutes=20)).timestamp()
+        live_plugin.air_reader._groups.clear()
+        live_plugin.air_reader.record_human_message(expected_umo, now_ts=twenty_min_ago)
+        ambient_delivered = await live_plugin.run_ambient_tick()
+        assert ambient_delivered == [expected_umo]
+        # 主动推送无 msg_id，不占用被动回复上下文且无原生 Markdown 报错
+        assert "msg_id" not in group_api_posts[-1]
+        assert group_api_posts[-1]["msg_type"] == 7
+
+        await live_plugin.terminate()
+    finally:
+        for smd in list(star_registry):
+            if getattr(smd, "star_cls", None) is not None and hasattr(
+                smd.star_cls, "terminate"
+            ):
+                try:
+                    await smd.star_cls.terminate()
+                except Exception:
+                    pass
+        star_map.clear()
+        star_map.update(saved_star_map)
+        star_registry.clear()
+        star_registry.extend(saved_star_reg)
+        star_handlers_registry.clear()
+        for h in saved_handlers:
+            star_handlers_registry.append(h)
+        for mod_key in list(sys.modules):
+            if mod_key in ("data", "data.plugins") or mod_key.startswith(
+                "data.plugins.astrbot_sowing_discord"
+            ):
+                sys.modules.pop(mod_key, None)
         if hasattr(astr_db, "engine"):
             await astr_db.engine.dispose()
         await runner.cleanup()

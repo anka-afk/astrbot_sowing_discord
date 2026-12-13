@@ -22,6 +22,7 @@ try:
         Star,
         build_onebot_get_msg_fn,
         consume_cached_migration_report,
+        detect_platform_type,
         extract_command_tail,
         extract_event_umo,
         extract_onebot_notice,
@@ -66,6 +67,7 @@ except ImportError:
         Star,
         build_onebot_get_msg_fn,
         consume_cached_migration_report,
+        detect_platform_type,
         extract_command_tail,
         extract_event_umo,
         extract_onebot_notice,
@@ -565,7 +567,7 @@ class SowingDiscordPlugin(Star):
             stop_event_propagation(event)
             return
         res = await self.manual_pull_handler.pull_and_deliver(
-            group_umo, tag=resolved_tag, trigger_type="manual"
+            group_umo, tag=resolved_tag, trigger_type="manual", event=event
         )
         if not res.ok and res.message:
             yield event.plain_result(res.message)
@@ -635,7 +637,15 @@ class SowingDiscordPlugin(Star):
         full_args = extract_command_tail(
             event, ("史库",), fallback_arg=args
         )
-        reply = self.admin_handler.handle(group_umo, full_args, is_authorized=authorized)
+        platform_name = detect_platform_type(
+            group_umo, context=self.context, event=event
+        )
+        reply = self.admin_handler.handle(
+            group_umo,
+            full_args,
+            is_authorized=authorized,
+            platform_name=platform_name,
+        )
         yield event.plain_result(reply)
         stop_event_propagation(event)
 

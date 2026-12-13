@@ -36,9 +36,9 @@
     "default": []
   },
   "local_onebot_groups": {
-    "description": "本地事件驱动源群列表 (OneBot)",
+    "description": "本地事件驱动源群列表 (仅 OneBot v11)",
     "type": "list",
-    "hint": "可选。仅监听 group_msg_emoji_like 贴表情事件，彻底废除旧版轮询；v1 的 banshi_group_list 将自动迁入此处",
+    "hint": "可选，仅限 aiocqhttp 适配器。被动监听 group_msg_emoji_like 贴表情事件单次采集，无轮询；QQ 官方机器人无需配置此项，直接使用官方 Hub / RSS 或 /投稿 即可",
     "default": []
   },
   "local_emoji_threshold": {
@@ -48,9 +48,9 @@
     "default": 3
   },
   "target_groups": {
-    "description": "目标搬史群列表",
+    "description": "目标自动搬史群列表",
     "type": "list",
-    "hint": "支持 unified_msg_origin 或纯群号；v1 的 banshi_target_list 将自动迁入此处",
+    "hint": "推荐填写完整 unified_msg_origin（如 qq_napcat:GroupMessage:123456 或 qq_official:GroupMessage:<group_openid>），也支持直接填 OneBot 纯群号或 QQ 官方机器人 group_openid。注：QQ 官方机器人主动推送受腾讯官方主动消息权限与配额约束，手动 @Bot /来坨史 不受此限制",
     "default": []
   },
   "default_max_nsfw": {
@@ -127,9 +127,9 @@
     "default": 5.0
   },
   "qq_native_forward": {
-    "description": "QQ 端优先尝试原生合并转发聊天记录",
+    "description": "OneBot 端优先尝试原生合并转发聊天记录",
     "type": "bool",
-    "hint": "仅对 aiocqhttp 平台的 chat_record 生效（支持多层嵌套转发）；若原生转发失败自动无缝回退为 rendered_images 切片图",
+    "hint": "仅对 OneBot v11 (aiocqhttp) 的 chat_record 生效（支持最多 3 层嵌套转发，失败自动回退切片图）；QQ 官方机器人、微信、TG、Discord 等平台自动投递高清切片图（WebP 自动转码 JPG）",
     "default": true
   },
   "media_cache_max_mb": {

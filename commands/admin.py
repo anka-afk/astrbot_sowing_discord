@@ -6,6 +6,7 @@ from typing import Any, Optional, Sequence
 
 try:
     from ..ambient.air_reader import AirReader, parse_quiet_hours
+    from ..astrbot_compat import format_public_url_for_platform, is_qq_official_platform
     from ..migration import MigrationReport
     from ..models.meme import VALID_NSFW_LEVELS
     from ..sources.base import BaseSource
@@ -13,6 +14,7 @@ try:
     from ..storage.db import SowingDB
 except ImportError:
     from ambient.air_reader import AirReader, parse_quiet_hours
+    from astrbot_compat import format_public_url_for_platform, is_qq_official_platform
     from migration import MigrationReport
     from models.meme import VALID_NSFW_LEVELS
     from sources.base import BaseSource
@@ -75,16 +77,22 @@ class AdminHandler:
         args_text: str = "",
         *,
         is_authorized: bool = True,
+        platform_name: str = "",
     ) -> str:
         tokens = [t for t in (args_text or "").strip().split() if t]
         sub = (tokens[0] if tokens else "状态").lower()
         rest = tokens[1:]
 
         if not is_authorized and self._requires_authorization(sub, rest):
+            if is_qq_official_platform(platform_name):
+                return (
+                    f"{UNAUTHORIZED_MESSAGE}\n"
+                    "（提示：QQ 官方机器人群聊接口不下发群管身份，请将您的用户 OpenID 填入 AstrBot 配置的 admins_id 管理员列表）"
+                )
             return UNAUTHORIZED_MESSAGE
 
         if sub in ("状态", "status"):
-            return self._cmd_status(group_umo)
+            return self._cmd_status(group_umo, platform_name=platform_name)
         if sub in ("开关", "toggle", "switch"):
             return self._cmd_toggle(group_umo, rest)
         if sub in ("订阅", "sources", "sub"):
@@ -106,7 +114,7 @@ class AdminHandler:
             "- `/史库 读空气 [状态|开|关|冷却 <分钟>|免打扰 <HH:MM-HH:MM>]`：管理读空气状态机"
         )
 
-    def _cmd_status(self, group_umo: str) -> str:
+    def _cmd_status(self, group_umo: str, *, platform_name: str = "") -> str:
         stats = self.db.get_stats()
         cfg = self.db.get_group_settings(group_umo, defaults=self.default_group_settings)
         unsent = self.db.count_unsent(group_umo, max_nsfw=int(cfg["max_nsfw"]))
@@ -114,6 +122,9 @@ class AdminHandler:
             group_umo,
             quiet_hours=cfg["quiet_hours"],
             cooldown_sec=int(cfg["cooldown_sec"]),
+        )
+        portal_url = format_public_url_for_platform(
+            "https://banshi.ankaanka.org", platform_name
         )
         lines = [
             "=== 搬史 v2 史库状态 ===",
@@ -123,7 +134,7 @@ class AdminHandler:
             f"本群分级上限：{_NSFW_LABELS.get(int(cfg['max_nsfw']), str(cfg['max_nsfw']))}",
             f"本群屏蔽标签：{', '.join(cfg['blocked_tags']) if cfg['blocked_tags'] else '无'}",
             f"当前读空气状态：{air.state.value}（{air.reason}）",
-            "史库广场 & 网页投稿：https://banshi.ankaanka.org",
+            f"史库广场 & 网页投稿：{portal_url}",
         ]
         if self.migration_report and self.migration_report.migrated:
             lines.append(f"【迁移提示】{self.migration_report.summary}")
