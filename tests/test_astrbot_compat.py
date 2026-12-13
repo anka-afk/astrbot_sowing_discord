@@ -194,6 +194,13 @@ def test_metadata_yaml_declares_v430_marketplace_category() -> None:
     assert metadata["social_link"]
     assert isinstance(metadata["tags"], list) and metadata["tags"]
 
+    logo_file = root / "logo.png"
+    assert logo_file.is_file()
+    assert logo_file.stat().st_size < 1_000_000
+    with PILImage.open(logo_file) as logo_img:
+        assert logo_img.format == "PNG"
+        assert logo_img.width == logo_img.height >= 256
+
 
 @pytest.mark.skipif(
     not ASTRBOT_AVAILABLE,

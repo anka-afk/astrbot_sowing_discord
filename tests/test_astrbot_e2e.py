@@ -539,6 +539,7 @@ async def test_real_astrbot_full_end_to_end_pipeline(
 
         loaded_meta = real_ctx.get_registered_star("astrbot_sowing_discord")
         assert loaded_meta is not None and loaded_meta.activated is True
+        assert loaded_meta.logo_path and Path(loaded_meta.logo_path).name == "logo.png"
         live_plugin = loaded_meta.star_cls
         assert live_plugin is not None
 

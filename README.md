@@ -2,6 +2,10 @@
 
 <div align="center">
 
+<img src="logo.png" width="180" alt="AstrBot Sowing Discord Logo" />
+
+<br />
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 ![Version](https://img.shields.io/badge/Version-2.0.3-purple)
 ![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.28.2-orange)
