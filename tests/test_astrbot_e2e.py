@@ -1175,12 +1175,10 @@ async def test_real_qq_official_adapter_end_to_end_pipeline(
 
     async def _dispatch_qq_official_group_msg(payload_d: dict[str, Any]) -> Any:
         qq_msg = PatchedGroupMessage(qq_adapter.client.api, "evt-1", payload_d)
-        abm = await QQOfficialPlatformAdapter._parse_from_qqofficial(
-            qq_msg,
-            MessageType.GROUP_MESSAGE,
-            force_group_mention=True,
-            bot=None,
-        )
+        parse = QQOfficialPlatformAdapter._parse_from_qqofficial
+        # 4.30.0 根据消息中的 mentions 自动识别，较新版本支持显式指定。
+        options = {"force_group_mention": True} if "force_group_mention" in inspect.signature(parse).parameters else {}
+        abm = await parse(qq_msg, MessageType.GROUP_MESSAGE, bot=None, **options)
         abm.group_id = qq_msg.group_openid
         abm.session_id = abm.group_id
         qq_adapter.remember_session_scene(abm.session_id, "group")
