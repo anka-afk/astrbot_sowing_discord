@@ -302,7 +302,7 @@ class AstrBotSink:
                     if comp is not None:
                         components.append(comp)
                 link = block.play_page_url or block.url
-                if link:
+                if is_public_http_url_literal(link, self.trusted_origins):
                     components.append(Plain(f"[视频] {link}"))
 
         if not components:

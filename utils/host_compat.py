@@ -893,7 +893,7 @@ def _normalize_component_to_chat_parts(
                     "file": str(data.get("file") or data.get("url") or ""),
                 }
             )
-        elif ctype in ("node", "forward"):
+        elif ctype in ("node", "forward", "forward_quote"):
             sub_nodes = (
                 data.get("content") or data.get("messages") or data.get("nodes") or []
             )
@@ -934,8 +934,8 @@ def _normalize_component_to_chat_parts(
         norm = normalize_chat_node(comp)
         if norm is not None:
             nested.append(norm)
-    elif cname == "nodes":
-        for sn in getattr(comp, "nodes", None) or []:
+    elif cname in ("nodes", "forward"):
+        for sn in getattr(comp, "nodes", None) or getattr(comp, "content", None) or []:
             norm = normalize_chat_node(sn)
             if norm is not None:
                 nested.append(norm)
@@ -1100,9 +1100,13 @@ def _collect_components_into(
             if url:
                 images.append({"url": url})
         elif cname == "video":
-            videos.append(
-                {"file": str(getattr(comp, "file", "") or getattr(comp, "url", "") or "")}
+            # OneBot 的 file 常是平台资源 ID；优先使用实际下载地址或宿主临时路径。
+            location = (
+                getattr(comp, "url", None)
+                or getattr(comp, "path", None)
+                or getattr(comp, "file", None)
             )
+            videos.append({"file": str(location or "").strip()})
         elif cname == "node":
             norm = normalize_chat_node(comp)
             if norm is not None:

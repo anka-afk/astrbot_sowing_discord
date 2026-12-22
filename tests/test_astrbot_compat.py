@@ -184,7 +184,7 @@ def test_metadata_yaml_declares_v430_marketplace_category() -> None:
     root = Path(__file__).resolve().parents[1]
     metadata = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
     assert metadata["name"] == PLUGIN_NAME == "astrbot_sowing_discord"
-    assert metadata["version"] == PLUGIN_VERSION == "2.0.4"
+    assert metadata["version"] == PLUGIN_VERSION == "2.0.5"
     assert metadata["repo"] == PLUGIN_REPO
     assert metadata["category"] == "entertainment"
     assert metadata["category"] in RECOMMENDED_PLUGIN_CATEGORIES

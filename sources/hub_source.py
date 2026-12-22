@@ -12,10 +12,12 @@ import aiohttp
 from astrbot.api import logger
 
 try:
+    from ..astrbot_compat import PLUGIN_VERSION
     from ..models.meme import ChatMessageNode, HubMeta, MemeItem
     from ..sinks.media_cache import MediaCache
     from ..storage.db import SowingDB
 except ImportError:
+    from astrbot_compat import PLUGIN_VERSION
     from models.meme import ChatMessageNode, HubMeta, MemeItem
     from sinks.media_cache import MediaCache
     from storage.db import SowingDB
@@ -130,7 +132,7 @@ class HubSource(BaseSource):
         tags: Optional[list[str]] = None,
         exclude_tags: Optional[list[str]] = None,
         max_nsfw: int = 1,
-        client_version: str = "2.0.0",
+        client_version: str = PLUGIN_VERSION,
         timeout_sec: float = 15.0,
         session: Optional[aiohttp.ClientSession] = None,
         base_backoff_sec: int = 30,
@@ -336,8 +338,7 @@ class HubSource(BaseSource):
             return SyncResult(source_id=self.source_id, skipped_backoff=True, error="circuit_open")
 
         try:
-            if self._meta is None:
-                await self.fetch_meta()
+            await self.fetch_meta()  # 复用 TTL，让运行中的插件跟随 Hub 能力开关。
             headers = await self._auth_headers()
             cursor = self._get_cursor()
             after_seq = int(cursor.get("next_seq", 0))
@@ -438,8 +439,7 @@ class HubSource(BaseSource):
         if not self.enabled or self.is_in_backoff():
             return []
         try:
-            if self._meta is None:
-                await self.fetch_meta()
+            await self.fetch_meta()
             headers = await self._auth_headers()
             params: dict[str, Any] = {
                 "limit": max(1, min(int(limit), 50)),

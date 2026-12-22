@@ -94,7 +94,7 @@ PLUGIN_NAME = "astrbot_sowing_discord"
 PLUGIN_DISPLAY_NAME = "搬史自动化"
 PLUGIN_AUTHOR = "Anka"
 PLUGIN_DESC = "搬史自动化 2.0：零加群多源可插拔跨平台群聊搬史与读空气破冰插件（支持 OneBot / QQ官方Bot / TG / 微信等）"
-PLUGIN_VERSION = "2.0.4"
+PLUGIN_VERSION = "2.0.5"
 PLUGIN_REPO = "https://github.com/anka-afk/astrbot_sowing_discord"
 MIN_ASTRBOT_VERSION = ">=4.28.2"
 

@@ -1,10 +1,14 @@
 name: Plugin CI
 
 on:
+  workflow_dispatch:
   push:
     branches: ["main", "v2"]
   pull_request:
     branches: ["main", "v2"]
+
+permissions:
+  contents: read
 
 jobs:
   pytest:
@@ -20,3 +24,27 @@ jobs:
           pip install aiohttp httpx pyyaml pillow pytest pytest-asyncio
       - name: Run unit tests
         run: pytest -v
+
+  astrbot-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        astrbot: ["4.30.0", "4.30.5"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install AstrBot and its OneBot and QQ adapters
+        run: python -m pip install "AstrBot==${{ matrix.astrbot }}" pytest pytest-asyncio httpx
+      - name: Verify real host types, plugin lifecycle and adapters
+        env:
+          SOWING_REQUIRE_ASTRBOT: "1"
+          ASTRBOT_ROOT: ${{ runner.temp }}/astrbot
+        run: |
+          mkdir -p "$ASTRBOT_ROOT"
+          python -m pytest -v \
+            tests/test_astrbot_compat.py::test_public_exports_preserve_runtime_type_identity \
+            tests/test_astrbot_e2e.py

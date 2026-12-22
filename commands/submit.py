@@ -1,4 +1,4 @@
-"""Command handler for /投稿: local anonymization, video blocking, two-step upload & duplicate early-stop."""
+"""Command handler for /投稿: anonymization, optional short clips and two-step upload."""
 
 from __future__ import annotations
 
@@ -14,11 +14,15 @@ from astrbot.api import logger
 try:
     from ..models.meme import DEFAULT_LIMITS
     from ..sources.hub_source import HubSource
-    from ..utils.net_safety import create_safe_http_session, is_safe_http_url, safe_fetch_bytes
+    from ..utils.net_safety import (
+        create_safe_http_session, is_public_http_url_literal, is_safe_http_url, safe_fetch_bytes,
+    )
 except ImportError:
     from models.meme import DEFAULT_LIMITS
     from sources.hub_source import HubSource
-    from utils.net_safety import create_safe_http_session, is_safe_http_url, safe_fetch_bytes
+    from utils.net_safety import (
+        create_safe_http_session, is_public_http_url_literal, is_safe_http_url, safe_fetch_bytes,
+    )
 
 
 class MediaValidationError(ValueError):
@@ -41,6 +45,8 @@ _VIDEO_LINK_HOSTS: dict[str, str] = {
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".m4v")
+_MAX_VIDEO_BYTES = 8 * 1024 * 1024
+_MP4_BRANDS = {b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V "}
 
 
 def _alias_for_index(idx: int) -> str:
@@ -66,30 +72,26 @@ def detect_video_link(text: str) -> Optional[dict[str, str]]:
 
 
 def extract_raw_video_present(payload: dict[str, Any]) -> bool:
-    """Return True if submission input contains raw local video attachments."""
-    if payload.get("videos"):
-        return True
-    for seg in payload.get("segments") or []:
-        if not isinstance(seg, dict):
+    """Detect video even in nested forwarded nodes before anonymization drops unsupported parts."""
+    pending: list[Any] = [payload]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
             continue
-        stype = str(seg.get("type", "")).lower()
-        if stype in ("video", "short_video", "video_file"):
+        seen.add(id(node))
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        if node.get("videos") or str(node.get("type", "")).lower() in ("video", "short_video", "video_file"):
             return True
-        url = str(seg.get("url") or (seg.get("data") or {}).get("url") or (seg.get("data") or {}).get("file") or "")
-        if url.lower().split("?", 1)[0].endswith(_VIDEO_EXTS):
+        if str(node.get("mime", "")).lower().startswith("video/"):
             return True
-    for img in payload.get("images") or []:
-        if isinstance(img, dict):
-            mime = str(img.get("mime", "")).lower()
-            filename = str(img.get("filename", "")).lower()
-            url = str(img.get("url", "")).lower()
-            if mime.startswith("video/") or filename.endswith(_VIDEO_EXTS) or url.split("?", 1)[0].endswith(_VIDEO_EXTS):
+        for key in ("url", "file", "filename"):
+            path = str(node.get(key, "")).lower().split("?", 1)[0].split("#", 1)[0]
+            if path.endswith(_VIDEO_EXTS):
                 return True
-    for node in payload.get("chat_nodes") or []:
-        if isinstance(node, dict):
-            for part in node.get("content") or []:
-                if isinstance(part, dict) and str(part.get("type", "")).lower() in ("video", "video_file"):
-                    return True
+        pending.extend(node.values())
     return False
 
 
@@ -171,7 +173,7 @@ def anonymize_chat_nodes(
 ) -> list[dict[str, Any]]:
     """
     Scrub real QQ/group IDs/nicknames/avatars, map senders in appearance order to
-    `群友A`, `群友B`, ... with `avatar_color_idx`, and enforce `max_depth=1, max_nodes=20`.
+    `群友A`, `群友B`, ... with `avatar_color_idx`, respecting the Hub's depth and node limits.
     """
     flattened = _flatten_chat_nodes(raw_nodes, max_depth=max_depth)[:max_nodes]
     alias_map: dict[str, tuple[str, int]] = {}
@@ -234,8 +236,8 @@ class SubmitResult:
 class SubmitHandler:
     """
     Handles /投稿 with:
-    1. Raw video blocking (unless Hub `/meta` enables `video_file`)
-    2. Local anonymization (`群友A/B`, `max_chat_depth=1`, `max_chat_nodes=20`)
+    1. One optional MP4 attachment when Hub `/meta` enables `video_file`
+    2. Local chat anonymization (`群友A/B`)
     3. Local media fetch + Step 1 upload to `POST /api/v1/submissions/media` with duplicate early-stop
     4. Step 2 structured submission to `POST /api/v1/submissions`
     """
@@ -271,10 +273,6 @@ class SubmitHandler:
             "max_chat_depth": meta.limits.max_chat_depth,
         }
 
-    def _video_file_allowed(self) -> bool:
-        meta = self.hub_source.cached_meta
-        return bool(meta is not None and meta.capabilities.video_file)
-
     async def _fetch_media_bytes(
         self, item: dict[str, Any], *, max_bytes: Optional[int] = None
     ) -> tuple[bytes, str, str]:
@@ -286,6 +284,8 @@ class SubmitHandler:
         )
 
         if isinstance(item.get("data_bytes"), (bytes, bytearray)):
+            if len(item["data_bytes"]) > byte_cap:
+                raise MediaValidationError(f"媒体文件过大（上限 {byte_cap // (1024 * 1024)} MiB）")
             data = bytes(item["data_bytes"])
             filename = str(item.get("filename") or "image.png")
             mime = str(item.get("mime") or ("image/gif" if filename.lower().endswith(".gif") else "image/png"))
@@ -295,10 +295,11 @@ class SubmitHandler:
         if not url:
             raise ValueError("Missing media bytes or url")
 
-        if self._media_fetcher is not None:
-            return await self._media_fetcher(url)
-
         if is_safe_http_url(url):
+            if self._media_fetcher is not None:
+                if not is_public_http_url_literal(url, self.trusted_origins):
+                    raise ValueError("Invalid media URL")
+                return await self._media_fetcher(url)
             own_session = self._session is None or self._session.closed
             session = (
                 self._session
@@ -323,10 +324,10 @@ class SubmitHandler:
 
         # Non-HTTP(S) input: disallow URI schemes and require explicitly configured safe local dir
         lowered = url.lower()
-        if lowered.startswith(("file:", "javascript:", "data:", "ftp:", "gopher:")):
+        if lowered.startswith(("file:", "javascript:", "data:", "ftp:", "gopher:", "//", "\\")):
             raise ValueError("Unsupported URI scheme for media submission")
 
-        if not self.allowed_local_dirs:
+        if not self.allowed_local_dirs or not Path(url).is_absolute():
             raise ValueError("Local file reads are disabled for media submissions")
 
         resolved = Path(url).resolve()
@@ -337,12 +338,15 @@ class SubmitHandler:
         st = resolved.stat()
         if st.st_size > byte_cap:
             raise MediaValidationError(f"媒体文件过大（上限 {byte_cap // (1024 * 1024)}MB）")
-        data = resolved.read_bytes()
+        with resolved.open("rb") as stream:
+            data = stream.read(byte_cap + 1)
         ext = resolved.suffix.lower()
-        mime = "image/gif" if ext == ".gif" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        mime = {".mp4": "video/mp4", ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "image/jpeg")
         return data, resolved.name, mime
 
     def _validate_media_size(self, data: bytes, mime: str, filename: str, limits: dict[str, int]) -> None:
+        if mime.lower().startswith("video/") or data[4:8] == b"ftyp":
+            raise MediaValidationError("请将短视频作为单独的视频附件投稿。")
         is_gif = "gif" in mime.lower() or filename.lower().endswith(".gif") or data[:6] in (b"GIF87a", b"GIF89a")
         if is_gif and len(data) > limits["max_gif_bytes"]:
             raise MediaValidationError(f"GIF 文件过大（上限 {limits['max_gif_bytes'] // (1024 * 1024)}MB）")
@@ -367,6 +371,40 @@ class SubmitHandler:
             existing_item_id=existing_id,
         )
 
+    async def _upload_video(self, video: dict[str, Any], *, is_bot_admin: bool) -> SubmitResult:
+        try:
+            # fetch_meta uses the source's TTL. Fail closed if it cannot confirm the capability.
+            meta = await self.hub_source.fetch_meta()
+        except Exception:
+            return SubmitResult(False, "暂时无法确认史库是否接受短视频，请稍后重试。")
+        if not meta.capabilities.video_file:
+            return SubmitResult(False, "本站暂不支持投稿原始视频文件，可改用白名单视频外链。")
+
+        try:
+            data, _, _ = await self._fetch_media_bytes(video, max_bytes=_MAX_VIDEO_BYTES)
+        except Exception:
+            return SubmitResult(False, "无法读取视频，请检查附件是否可用且不超过 8 MiB。")
+        if len(data) > _MAX_VIDEO_BYTES or data[4:8] != b"ftyp" or bytes(data[8:12]) not in _MP4_BRANDS:
+            return SubmitResult(False, "仅支持不超过 8 MiB 的 MP4 视频。")
+
+        try:
+            # Never forward the original filename, URL, local path or platform identity.
+            uploaded = await self.hub_source.upload_media(
+                data, filename="clip.mp4", content_type="video/mp4", include_user_token=is_bot_admin
+            )
+        except aiohttp.ClientResponseError as exc:
+            if exc.status in (413, 415, 422):
+                return SubmitResult(False, "视频未通过校验。请使用 15 秒以内、最大 8 MiB 的 H.264 MP4，可含一条 AAC 音轨。")
+            return SubmitResult(False, "史库暂时无法接收视频，请稍后重试。")
+        except (aiohttp.ClientError, TimeoutError):
+            return SubmitResult(False, "视频上传失败，请稍后重试。")
+        if uploaded.get("duplicate"):
+            return self._duplicate_result(uploaded)
+        media_id = uploaded.get("media_id")
+        if uploaded.get("mime") != "video/mp4" or not isinstance(media_id, str) or not media_id:
+            return SubmitResult(False, "史库未返回有效的视频编号，投稿已停止。")
+        return SubmitResult(True, "", blocks_submitted=[{"type": "video_file", "media_id": media_id}])
+
     async def submit(
         self,
         *,
@@ -380,19 +418,11 @@ class SubmitHandler:
         is_bot_admin: bool = False,
     ) -> SubmitResult:
         """Execute full local validation, scrubbing, media upload (with early-stop), and submission."""
-        raw_payload = {
-            "images": images or [],
-            "chat_nodes": chat_nodes or [],
-            "videos": videos or [],
-            "segments": segments or [],
-        }
-
-        # 1. Block local raw videos when Hub doesn't advertise video_file capability
-        if extract_raw_video_present(raw_payload) and not self._video_file_allowed():
-            return SubmitResult(
-                ok=False,
-                message="暂不支持投稿原始视频文件（当前仅支持图文、GIF、聊天记录及白名单视频外链）。",
-            )
+        # Reject mixed/nested videos before uploading any media or flattening chat nodes.
+        if extract_raw_video_present({"images": images, "chat_nodes": chat_nodes, "segments": segments}):
+            return SubmitResult(False, "不支持聊天记录内嵌视频或用图片代替视频，请单独引用一个视频附件投稿。")
+        if videos and (len(videos) != 1 or images or chat_nodes or not isinstance(videos[0], dict)):
+            return SubmitResult(False, "一次只能投稿一个视频，可附文字，不能混合图片或聊天记录。")
 
         limits = self._limits()
         max_fetch_bytes = max(limits["max_image_bytes"], limits["max_gif_bytes"])
@@ -403,7 +433,7 @@ class SubmitHandler:
         # 2. Text & whitelisted video_link extraction
         clean_text = (text or "").strip()
         if clean_text:
-            vlink = detect_video_link(clean_text)
+            vlink = None if videos else detect_video_link(clean_text)
             if vlink is not None:
                 blocks.append(
                     {
@@ -415,6 +445,12 @@ class SubmitHandler:
                 )
             else:
                 blocks.append({"type": "text", "text": clean_text})
+
+        if videos:
+            video_result = await self._upload_video(videos[0], is_bot_admin=is_bot_admin)
+            if not video_result.ok:
+                return video_result
+            blocks.extend(video_result.blocks_submitted)
 
         # 3. Upload standalone images / GIFs with duplicate early-stop
         for img in images or []:
@@ -455,7 +491,7 @@ class SubmitHandler:
             )
             uploaded_count += 1
 
-        # 4. Anonymize & flatten chat_record (max_chat_depth=1, max_chat_nodes=20), upload inline images
+        # 4. Anonymize & flatten chat_record, upload inline images
         if chat_nodes:
             sanitized_nodes = anonymize_chat_nodes(
                 chat_nodes,
@@ -525,12 +561,15 @@ class SubmitHandler:
             )
 
         # 5. Step 2: submit structured item
-        resp = await self.hub_source.submit_item(
-            blocks=blocks,
-            title=title.strip(),
-            tags=[t.strip() for t in (tags or []) if t.strip()],
-            include_user_token=is_bot_admin,
-        )
+        try:
+            resp = await self.hub_source.submit_item(
+                blocks=blocks,
+                title=title.strip(),
+                tags=[t.strip() for t in (tags or []) if t.strip()],
+                include_user_token=is_bot_admin,
+            )
+        except (aiohttp.ClientError, TimeoutError):
+            return SubmitResult(False, "史库未确认投稿，请稍后查看审核状态。")
         sub_id = str(resp.get("submission_id", ""))
         status = str(resp.get("status", "pending"))
         return SubmitResult(
@@ -538,5 +577,5 @@ class SubmitHandler:
             submission_id=sub_id,
             status=status,
             blocks_submitted=blocks,
-            message=f"投稿成功（编号：{sub_id}，状态：{status}），已自动脱敏并进入人工审核队列，感谢投喂！",
+            message=f"投稿成功（编号：{sub_id}，状态：{status}），已进入人工审核队列，感谢投喂！",
         )

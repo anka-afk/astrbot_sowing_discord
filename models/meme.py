@@ -469,7 +469,7 @@ class HubCapabilities:
         if not isinstance(data, dict):
             return cls()
         return cls(
-            video_file=bool(data.get("video_file", False)),
+            video_file=data.get("video_file") is True,
             feedback=bool(data.get("feedback", True)),
         )
 

@@ -48,7 +48,7 @@ def _make_item(
 def test_metadata_and_conf_schema_valid() -> None:
     root = Path(__file__).resolve().parent.parent
     meta = yaml.safe_load((root / "metadata.yaml").read_text(encoding="utf-8"))
-    assert meta["version"] == PLUGIN_VERSION == "2.0.4"
+    assert meta["version"] == PLUGIN_VERSION == "2.0.5"
     assert meta["name"] == "astrbot_sowing_discord"
     assert meta["repo"] == PLUGIN_REPO
 

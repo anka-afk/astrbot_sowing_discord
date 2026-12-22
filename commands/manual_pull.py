@@ -77,13 +77,21 @@ class ManualPullHandler:
             group_umo, max_nsfw=max_nsfw, limit=80
         )
         candidates = self.dedup.filter_unsent_for_group(group_umo, candidates)
-        filtered = self.meme_filter.filter_items(
-            candidates,
-            max_nsfw=max_nsfw,
-            blocked_tags=blocked_tags,
-            required_tag=tag,
-        )
-        return filtered[0] if filtered else None
+        video_hubs = {
+            src.hub_id for src in self.sources
+            if isinstance(src, HubSource) and src.enabled and src.cached_meta
+            and src.cached_meta.capabilities.video_file
+        }
+        for item in candidates:
+            if self.meme_filter.matches(
+                item,
+                max_nsfw=max_nsfw,
+                blocked_tags=blocked_tags,
+                required_tag=tag,
+                allow_video_file=item.source_type == "hub" and item.hub_id in video_hubs,
+            ):
+                return item
+        return None
 
     async def _replenish(
         self, settings: dict[str, Any], tag: Optional[str] = None

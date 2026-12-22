@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from aiohttp import web
@@ -26,6 +27,7 @@ from pipeline.filter import MemeFilter
 from sinks.astrbot_sink import AstrBotSink
 from sources.hub_source import HubSource, verify_pow
 from storage.db import SowingDB
+from utils.host_compat import extract_submission_parts
 
 
 def test_anonymize_chat_nodes_depth_limit_and_node_cap() -> None:
@@ -84,7 +86,7 @@ async def _start_submit_and_feedback_hub(state: dict[str, Any]) -> tuple[web.App
                 "hub_id": "official-main",
                 "hub_name": "Test Hub",
                 "schema_version": "1.0",
-                "capabilities": {"video_file": False, "feedback": True},
+                "capabilities": {"video_file": state.get("video_enabled", False), "feedback": True},
                 "limits": {
                     "max_image_bytes": 10_485_760,
                     "max_gif_bytes": 5_242_880,
@@ -119,6 +121,10 @@ async def _start_submit_and_feedback_hub(state: dict[str, Any]) -> tuple[web.App
         assert field is not None and field.name == "file"
         content = await field.read()
         state["uploads"].append(content)
+        if field.headers.get("Content-Type") == "video/mp4":
+            assert field.filename == "clip.mp4"
+            if state.get("invalid_video"):
+                return web.json_response({"detail": "invalid video"}, status=422)
         if state.get("dup_mode") == "approved":
             return web.json_response(
                 {
@@ -143,6 +149,7 @@ async def _start_submit_and_feedback_hub(state: dict[str, Any]) -> tuple[web.App
         return web.json_response(
             {
                 "media_id": f"media-{idx}",
+                "mime": field.headers.get("Content-Type"),
                 "duplicate": False,
                 "existing_status": None,
                 "existing_item_id": None,
@@ -163,6 +170,11 @@ async def _start_submit_and_feedback_hub(state: dict[str, Any]) -> tuple[web.App
         state["feedback_batches"].append(body["events"])
         return web.json_response({"accepted": len(body["events"])})
 
+    async def handle_clip(req: web.Request) -> web.Response:
+        assert "Authorization" not in req.headers and "X-User-Token" not in req.headers
+        return web.Response(body=state["clip"], content_type="video/mp4")
+
+    app.router.add_get("/test.mp4", handle_clip)
     app.router.add_get("/api/v1/meta", handle_meta)
     app.router.add_get("/api/v1/instances/challenge", handle_challenge)
     app.router.add_post("/api/v1/instances/register", handle_register)
@@ -255,6 +267,113 @@ async def test_submit_two_step_video_block_and_duplicate_early_stop(tmp_path: Pa
         assert dup_pending.duplicate is True
         assert dup_pending.existing_item_id is None
         assert state["submissions"] == []
+    finally:
+        await hub.close()
+        db.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_optional_video_submit_and_playback(tmp_path: Path) -> None:
+    state = {
+        "video_enabled": True, "uploads": [], "upload_headers": [],
+        "submissions": [], "submit_headers": [],
+    }
+    runner, base_url = await _start_submit_and_feedback_hub(state)
+    db = SowingDB(tmp_path / "video.db")
+    hub = HubSource("hub:official-main", base_url, db, user_token="test-only")
+    allowed = tmp_path / "temp"
+    allowed.mkdir()
+    handler = SubmitHandler(hub, allowed_local_dirs=[allowed], trusted_origins=[base_url])
+    # 上传服务只检查客户端发出的请求。真正的流和时长校验由 Hub 执行。
+    clip = b"\x00\x00\x00\x18ftypisom" + bytes(12)
+    state["clip"] = clip
+    path = allowed / "private_name.mp4"
+    path.write_bytes(clip)
+    try:
+        video = type("Video", (), {"file": "opaque-id", "url": str(path)})()
+        reply = type("Reply", (), {"chain": [video]})()
+        parts = extract_submission_parts(SimpleNamespace(message_obj=SimpleNamespace(message=[reply])))
+        caption = "片段说明 https://b23.tv/test"
+        result = await handler.submit(videos=parts["videos"], text=caption)
+        assert result.ok
+        assert state["uploads"] == [clip]
+        assert state["submissions"] == [{"blocks": [
+            {"type": "text", "text": caption},
+            {"type": "video_file", "media_id": "media-1"},
+        ]}]
+        assert "X-User-Token" not in state["upload_headers"][0]
+
+        state["dup_mode"] = "pending"
+        duplicate = await handler.submit(videos=[{"url": f"{base_url}/test.mp4"}], is_bot_admin=True)
+        assert duplicate.duplicate and duplicate.existing_item_id is None
+        assert state["upload_headers"][-1]["X-User-Token"] == "test-only"
+        state["invalid_video"] = True
+        invalid = await handler.submit(videos=[{"data_bytes": clip}])
+        assert not invalid.ok and "15 秒" in invalid.message
+        assert len(state["submissions"]) == 1
+
+        sent = []
+
+        async def record(_umo, chain):
+            sent.append(chain)
+            return {"message_id": "msg-1"}
+
+        pull = ManualPullHandler(
+            db, Deduplicator(db), MemeFilter(), AstrBotSink(send_fn=record),
+            CommentaryGenerator(), [hub], default_group_settings={"llm_comment_prob": 0.0},
+        )
+        page = "https://example.org/m/clip"
+        block = MemeBlock(type="video_file", play_page_url=page, url="https://example.org/v/clip")
+        group = "telegram:GroupMessage:1"
+        db.upsert_item(MemeItem(id="other", hub_id="other", blocks=[block]), "hub:other")
+        assert pull._select_candidate(group, {}) is None
+        db.upsert_item(MemeItem(id="clip", hub_id=hub.hub_id, blocks=[block], title="片段"), hub.source_id)
+        assert (await pull.pull_and_deliver(group)).ok
+        assert [part.text for part in sent[0].chain][-1] == f"[视频] {page}"
+        state["video_enabled"] = False
+        await hub.fetch_meta(force=True)
+        assert pull._select_candidate("telegram:GroupMessage:2", {}) is None
+        assert not (await handler.submit(videos=[{"data_bytes": clip}])).ok
+        assert len(state["uploads"]) == 3
+    finally:
+        await hub.close()
+        db.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_video_rejects_mixed_nested_unsafe_or_oversized_input(tmp_path: Path) -> None:
+    state = {"video_enabled": True, "uploads": [], "upload_headers": [], "submissions": []}
+    runner, base_url = await _start_submit_and_feedback_hub(state)
+    db = SowingDB(tmp_path / "bad_video.db")
+    hub = HubSource("hub:official-main", base_url, db)
+    allowed = tmp_path / "temp"
+    allowed.mkdir()
+    handler = SubmitHandler(hub, allowed_local_dirs=[allowed])
+    clip = {"data_bytes": b"\x00\x00\x00\x18ftypisom" + bytes(12)}
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(clip["data_bytes"])
+    nested = {"content": [{"type": "forward_quote", "messages": [
+        {"content": [{"type": "short_video", "file": "nested"}]}
+    ]}]}
+    try:
+        for payload in (
+            {"videos": [clip, clip]},
+            {"videos": [clip], "images": [{"data_bytes": b"png"}]},
+            {"videos": [clip], "chat_nodes": [{"content": "caption"}]},
+            {"chat_nodes": [{"nested_nodes": [nested]}]},
+            {"videos": [{"file": str(allowed / ".." / outside.name)}]},
+            {"videos": [{"file": outside.as_uri()}]},
+            {"videos": [{"url": "http://127.0.0.1/private.mp4"}]},
+            {"videos": [{"data_bytes": b"not mp4"}]},
+            {"videos": [{"data_bytes": b"\x00\x00\x00\x18ftypavif"}]},
+            {"videos": [{"data_bytes": clip["data_bytes"] + bytes(8 * 1024 * 1024)}]},
+        ):
+            result = await handler.submit(text="不能只投稿文字", **payload)
+            assert not result.ok
+            assert str(tmp_path) not in result.message
+        assert not state["uploads"] and not state["submissions"]
     finally:
         await hub.close()
         db.close()
